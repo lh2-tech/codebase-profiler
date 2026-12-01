@@ -54,6 +54,7 @@ from extract_org_raw_data import (  # noqa: E402
     list_gitlab_groups_for_token,
     list_gitlab_projects_for_group,
     parse_tokens_file,
+    redact_secrets,
     zip_run_dir,
 )
 
@@ -85,7 +86,7 @@ def ui_log(message: str, *, exc: BaseException | None = None) -> None:
     lines = [f"{stamp} {message.rstrip()}"]
     if exc is not None:
         lines.append("".join(traceback.format_exception(type(exc), exc, exc.__traceback__)).rstrip())
-    payload = "\n".join(lines) + "\n"
+    payload = redact_secrets("\n".join(lines)) + "\n"
     with UI_LOG_LOCK:
         with UI_LOG_PATH.open("a", encoding="utf-8") as handle:
             handle.write(payload)
@@ -169,13 +170,17 @@ def build_support_bundle() -> Path:
             f"UI log: {UI_LOG_PATH}\n"
         )
         archive.writestr("README.txt", readme)
+        # Every text in the bundle is redacted on the way in, whatever wrote it: a log from an older build, a
+        # traceback or a child process line can still carry a token-bearing clone URL.
         archive.writestr(
             "ui-state.json",
-            json.dumps(state_snapshot, indent=2, ensure_ascii=False),
+            redact_secrets(json.dumps(state_snapshot, indent=2, ensure_ascii=False)),
         )
-        archive.writestr("ui-console-tail.log", "\n".join(log_tail) + ("\n" if log_tail else ""))
+        archive.writestr(
+            "ui-console-tail.log", redact_secrets("\n".join(log_tail) + ("\n" if log_tail else ""))
+        )
         if UI_LOG_PATH.is_file():
-            archive.write(UI_LOG_PATH, arcname="ui.log")
+            archive.writestr("ui.log", redact_secrets(UI_LOG_PATH.read_text(encoding="utf-8", errors="replace")))
 
         run_dir = Path(run_dir_value) if run_dir_value else None
         if run_dir and run_dir.is_dir() and is_under_archive(run_dir):
@@ -190,7 +195,10 @@ def build_support_bundle() -> Path:
             ):
                 candidate = run_dir / relative
                 if candidate.is_file():
-                    archive.write(candidate, arcname=f"run/{relative}")
+                    archive.writestr(
+                        f"run/{relative}",
+                        redact_secrets(candidate.read_text(encoding="utf-8", errors="replace")),
+                    )
     ui_log(f"Created support bundle: {bundle_path}")
     return bundle_path
 
@@ -640,7 +648,7 @@ def finalize_run_state(log_lines: list[str], returncode: int) -> None:
 
 def add_log(line: str) -> None:
     with LOCK:
-        STATE["log"].append(line.rstrip())
+        STATE["log"].append(redact_secrets(line.rstrip()))
         STATE["log"] = STATE["log"][-500:]
         persist_state()
 

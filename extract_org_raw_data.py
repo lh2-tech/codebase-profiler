@@ -94,6 +94,10 @@ DEFAULT_CLONE_TIMEOUT_SECONDS = 300
 DEFAULT_CLONE_RETRIES = 2
 # One last, longer clone try once every normal attempt has timed out or hit a network error; 0 turns it off.
 DEFAULT_CLONE_EXTENDED_TIMEOUT_SECONDS = 1200
+# Hard ceiling on one clone attempt, however steadily it progresses (the timeouts above are stall limits).
+DEFAULT_CLONE_MAX_SECONDS = 4 * 3600
+# Extra whole-pipeline passes at the end of a run over repos that failed with a retryable error.
+DEFAULT_END_RETRY_PASSES = 1
 # Extra whole-pipeline passes at the end of a run over repos that failed with a retryable error.
 DEFAULT_END_RETRY_PASSES = 1
 
@@ -133,7 +137,22 @@ LOCAL_LATEST_BRANCH = os.environ.get("EXTRACT_LOCAL_LATEST_BRANCH", "").strip().
     "true",
     "yes",
 }
-RETRYABLE_ERROR_CLASSES = frozenset({"timeout", "rate_limit", "network"})
+RETRYABLE_ERROR_CLASSES = frozenset({"timeout", "rate_limit", "network", "filesystem"})
+# Wording git and Python use when a write to the local disk fails (as opposed to the server refusing us).
+LOCAL_WRITE_MARKERS = (
+    "could not write",
+    "unable to write",
+    "could not create",
+    "unable to create",
+    "cannot create",
+    "could not open",
+    "unable to open",
+    "could not lock",
+    "unable to unlink",
+    "could not set 'core.",
+    "errno 13",
+    "[errno 1]",
+)
 
 BOT_NAME_PATTERNS = [
     re.compile(r, re.I)
@@ -152,6 +171,29 @@ BOT_NAME_PATTERNS = [
 ]
 
 CLONE_CREDENTIAL_RE = re.compile(r"(https?://)(?:x-access-token|oauth2|x-token-auth):[^@/\s]+@", re.I)
+# Anything that can end up in a log line, a traceback or a support bundle goes through redact_secrets().
+URL_CREDENTIAL_RE = re.compile(r"(https?://)[^/\s:@'\"]+:[^@/\s'\"]+@", re.I)
+TOKEN_SHAPES_RE = re.compile(
+    r"\b(?:gh[pousr]_[A-Za-z0-9]{20,255}|github_pat_[A-Za-z0-9_]{20,255}|glpat-[A-Za-z0-9_\-]{20,}"
+    r"|ATBB[A-Za-z0-9_\-]{20,}|ATATT[A-Za-z0-9_\-=]{20,}|sk-ant-[A-Za-z0-9_\-]{20,})"
+)
+AUTH_HEADER_RE = re.compile(r"((?:Authorization|PRIVATE-TOKEN)\s*[:=]\s*(?:(?:Bearer|Basic|token)\s+)?)\S+", re.I)
+
+
+def redact_secrets(text: str) -> str:
+    """Mask credentials in free text: user:secret@ in URLs, token-shaped strings, and auth headers."""
+    if not text:
+        return text
+    text = URL_CREDENTIAL_RE.sub(r"\1***:***@", text)
+    text = TOKEN_SHAPES_RE.sub("***", text)
+    return AUTH_HEADER_RE.sub(r"\1***", text)
+
+
+class RedactingFormatter(logging.Formatter):
+    """Formats as usual, then redacts the whole line, traceback included."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        return redact_secrets(super().format(record))
 GITHUB_MERGE_RE = re.compile(r"^Merge pull request #(\d+) from (\S+)")
 GITHUB_SQUASH_RE = re.compile(r"\(#(\d+)\)$")
 GITLAB_MR_RE = re.compile(r"See merge request (?:\S+)?!(\d+)")
@@ -565,7 +607,7 @@ def setup_logger(log_path: Path) -> logging.Logger:
     level = getattr(logging, level_name, logging.INFO)
     logger.setLevel(level)
     logger.handlers.clear()
-    fmt = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
+    fmt = RedactingFormatter("%(asctime)s %(levelname)s %(message)s")
     fh = logging.FileHandler(log_path, encoding="utf-8")
     fh.setFormatter(fmt)
     sh = logging.StreamHandler(sys.stdout)
@@ -648,6 +690,12 @@ def classify_error(exc: BaseException) -> str:
         return "timeout"
     if "429" in text or "rate limit" in text or "secondary rate" in text:
         return "rate_limit"
+    # "Permission denied" from our own disk (git could not write the clone it is making) is not a credentials
+    # problem: on a Docker Desktop bind mount it is often transient, so it must not end the repo like auth does.
+    if ("permission denied" in text or "operation not permitted" in text or "errno 13" in text) and any(
+        marker in text for marker in LOCAL_WRITE_MARKERS
+    ):
+        return "filesystem"
     if any(
         token in text
         for token in (
@@ -1290,6 +1338,76 @@ def probe_local_git(repo: Path, log: logging.Logger) -> bool:
     return False
 
 
+GIT_PROGRESS_LINE_RE = re.compile(
+    r"^(?:remote:\s*)?(?:Enumerating|Counting|Compressing|Receiving|Resolving|Updating files|Checking out"
+    r"|Filtering content|Total \d)",
+    re.I,
+)
+
+
+def _strip_git_progress(text: str) -> str:
+    """Drop git's progress meter lines (they are \\r-separated) so the real error is what remains."""
+    lines = re.split(r"[\r\n]+", text)
+    return "\n".join(line for line in lines if line.strip() and not GIT_PROGRESS_LINE_RE.match(line.strip()))
+
+
+def _run_clone_process(
+    cmd: list[str],
+    *,
+    timeout: int,
+    env: dict[str, str],
+    max_seconds: int = DEFAULT_CLONE_MAX_SECONDS,
+) -> subprocess.CompletedProcess[str]:
+    """Run ``git clone --progress`` and kill it only when it stops making progress.
+
+    ``timeout`` is a stall limit: the number of seconds git may go without printing anything (its progress meter
+    ticks several times a second while data arrives). A slow link or a big repo therefore no longer fails just for
+    taking long; one that is truly stuck still fails. ``max_seconds`` is a hard ceiling per attempt.
+    The TimeoutExpired raised carries no URL, so no credential can reach a traceback."""
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env)
+    assert proc.stderr is not None
+    tail = bytearray()
+    last_activity = [time.monotonic()]
+
+    def pump() -> None:
+        fd = proc.stderr.fileno()
+        while True:
+            chunk = os.read(fd, 8192)
+            if not chunk:
+                return
+            last_activity[0] = time.monotonic()
+            tail.extend(chunk)
+            if len(tail) > 65536:
+                del tail[:-32768]
+
+    reader = threading.Thread(target=pump, daemon=True)
+    reader.start()
+    started = time.monotonic()
+    reason = ""
+    while True:
+        try:
+            proc.wait(timeout=1)
+            break
+        except subprocess.TimeoutExpired:
+            pass
+        now = time.monotonic()
+        if timeout > 0 and now - last_activity[0] > timeout:
+            reason = "stall"
+        elif max_seconds > 0 and now - started > max_seconds:
+            reason = "max"
+        if reason:
+            proc.kill()
+            proc.wait()
+            break
+    reader.join(timeout=5)
+    proc.stderr.close()
+    if reason:
+        exc = subprocess.TimeoutExpired(cmd="git clone", timeout=timeout if reason == "stall" else max_seconds)
+        exc.stalled = reason == "stall"  # type: ignore[attr-defined]
+        raise exc
+    return subprocess.CompletedProcess(cmd, proc.returncode, "", _strip_git_progress(tail.decode("utf-8", "replace")))
+
+
 def clone_repo(
     url: str,
     dest: Path,
@@ -1298,8 +1416,10 @@ def clone_repo(
     log: logging.Logger | None = None,
     extended_timeout: int = DEFAULT_CLONE_EXTENDED_TIMEOUT_SECONDS,
 ) -> None:
-    """Clone with a short timeout and a few retries. When the last of those fails on a timeout or network error,
-    one more try runs with ``extended_timeout``; if that fails too the error is raised and the run moves on."""
+    """Clone with a few retries. ``timeout`` is a no-progress limit, not a wall clock (see _run_clone_process), so
+    many big clones sharing one link slow down instead of all being killed and restarted from zero together.
+    When the last try fails on a timeout or network error, one more runs with ``extended_timeout`` as the stall
+    limit; if that fails too the error is raised and the run moves on."""
     attempts = max(1, retries + 1)
     attempt = 0
     attempt_timeout = timeout
@@ -1312,10 +1432,8 @@ def clone_repo(
         env = git_env({"GIT_LFS_SKIP_SMUDGE": "1"})
         timed_out: subprocess.TimeoutExpired | None = None
         try:
-            proc = subprocess.run(
-                ["git", *GIT_HARDEN_ARGS, "clone", "--recurse-submodules=0", url, str(dest)],
-                capture_output=True,
-                text=True,
+            proc = _run_clone_process(
+                ["git", *GIT_HARDEN_ARGS, "clone", "--progress", "--recurse-submodules=0", url, str(dest)],
                 timeout=attempt_timeout,
                 env=env,
             )
@@ -1325,12 +1443,17 @@ def clone_repo(
             return
         if timed_out is not None:
             shutil.rmtree(dest, ignore_errors=True)
+            what = (
+                f"no progress for {timed_out.timeout}s"
+                if getattr(timed_out, "stalled", True)
+                else f"still running after {timed_out.timeout}s"
+            )
             last_error = RuntimeError(
-                f"clone timed out after {attempt_timeout}s (attempt {attempt}/{attempts + int(extended_used)})"
+                f"clone timed out: {what} (attempt {attempt}/{attempts + int(extended_used)})"
             )
         else:
             detail = proc.stderr or proc.stdout or "clone failed"
-            detail = CLONE_CREDENTIAL_RE.sub(r"\1***:***@", detail)
+            detail = redact_secrets(CLONE_CREDENTIAL_RE.sub(r"\1***:***@", detail))
             try:
                 shutil.rmtree(dest)
             except FileNotFoundError:
@@ -1341,17 +1464,23 @@ def clone_repo(
                     log.warning("Cleanup failed after clone error (disk may be full): %s", exc)
             last_error = RuntimeError(detail[-800:])
         error_class = classify_error(last_error)
-        # Auth / not-found will not improve with retries.
+        # Auth / not-found will not improve with retries. ``from None``: the TimeoutExpired / git command must never
+        # be chained into the traceback, because the command line carries the token-bearing clone URL.
         if error_class in {"auth", "not_found", "disk_full"}:
-            raise last_error from timed_out
+            raise last_error from None
         if attempt >= attempts:
-            if extended_used or extended_timeout <= 0 or not is_retryable_error_class(error_class):
-                raise last_error from timed_out
+            if (
+                extended_used
+                or extended_timeout <= 0
+                or not is_retryable_error_class(error_class)
+                or error_class == "filesystem"  # a longer stall limit cannot help a local write error
+            ):
+                raise last_error from None
             extended_used = True
             attempt_timeout = extended_timeout
             if log is not None:
                 log.warning(
-                    "clone failed %s times (%s); one last try with a %ss timeout: %s",
+                    "clone failed %s times (%s); one last try with a %ss no-progress limit: %s",
                     attempts,
                     error_class,
                     extended_timeout,
@@ -3530,7 +3659,7 @@ def process_repo(
             row["span_days"],
         )
     except Exception as exc:
-        row["error"] = str(exc)[:500]
+        row["error"] = redact_secrets(str(exc))[:500]
         row["error_class"] = classify_error(exc)
         hashes_path.unlink(missing_ok=True)  # a failed repo is unknown, not a repo with a partial history
         log.exception(
@@ -3717,7 +3846,7 @@ def run_pass(
             except Exception as exc:
                 log.exception("Worker crashed while collecting a repository result")
                 row = empty_summary_row(target.org, target.full_name.split("/")[-1], target_subgroup(target))
-                row["error"] = f"worker crash: {exc}"[:500]
+                row["error"] = redact_secrets(f"worker crash: {exc}")[:500]
                 row["error_class"] = classify_error(exc)
             checkpoint.record(row)
             progress = checkpoint.progress_snapshot()
@@ -3751,11 +3880,18 @@ def run_passes(
         again = retryable_failed_targets(pool, checkpoint)
         if not again:
             return
-        log.info("Retry pass %s/%s: %s repos failed on a timeout or network error", number, retry_passes, len(again))
+        # One repo at a time: these failed on timeouts / network / disk trouble, which running them all at once
+        # again (as the first pass did) tends to reproduce.
+        log.info(
+            "Retry pass %s/%s: %s repos failed on a timeout, network or disk error; retrying one at a time",
+            number,
+            retry_passes,
+            len(again),
+        )
         run_pass(
             again,
             checkpoint,
-            workers=workers,
+            workers=1,
             log=log,
             process_kwargs=process_kwargs,
             label=f"Retry {number}/{retry_passes} ",

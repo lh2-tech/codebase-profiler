@@ -31,7 +31,7 @@ def _fail(text):
 
 class ExtendedCloneTests(unittest.TestCase):
     def _clone(self, run, **kwargs):
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(ex.subprocess, "run", side_effect=run) as proc, \
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(ex, "_run_clone_process", side_effect=run) as proc, \
                 mock.patch.object(ex.time, "sleep"):
             try:
                 ex.clone_repo("https://x/y.git", Path(tmp) / "dest", log=LOG, **kwargs)
@@ -43,7 +43,7 @@ class ExtendedCloneTests(unittest.TestCase):
     def test_a_third_timeout_is_followed_by_one_extended_try_then_it_ends(self):
         proc, error = self._clone(_timeout, timeout=30, retries=2, extended_timeout=90)
         self.assertEqual([c.kwargs["timeout"] for c in proc.call_args_list], [30, 30, 30, 90])
-        self.assertIn("timed out after 90s", str(error))
+        self.assertIn("no progress for 90s", str(error))
 
     def test_the_extended_try_can_succeed(self):
         calls = []
