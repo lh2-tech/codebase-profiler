@@ -63,6 +63,7 @@ import for_check
 import highlight
 import integrity
 import pr_signals
+import repo_id
 from count_merged_prs import (
     GITHUB_RATE_LIMIT_WAIT_SECONDS,
     github_api,
@@ -299,6 +300,10 @@ SUMMARY_FIELDS = [
     *commit_dedup.DEDUP_FIELDS,
     # Only for a repo above the duplicate threshold (DUPLICATE_THRESHOLD_PCT); blank otherwise.
     *commit_dedup.DETAIL_FIELDS,
+    # Repo identity (repo_id.py, spec v1). platform/host come from the run's own settings; blank for local/offline and non-git runs.
+    "platform",
+    "host",
+    *repo_id.FIELDS,
 ]
 
 TEST_DIR_HINTS = ("test", "tests", "spec", "specs", "__tests__")
@@ -2790,6 +2795,15 @@ def empty_summary_row(org: str, repo: str, subgroup: str = "") -> dict[str, Any]
     return row
 
 
+def _id_platform_host(target: "RepoTarget", github_host: str, gitlab_host: str) -> tuple[str, str]:
+    """(platform, bare host) from the run's own settings; blank for local/offline and non-git targets. Never guessed."""
+    if target.vcs != "git" or target.platform not in ("github", "gitlab", "bitbucket"):
+        return "", ""
+    host = {"github": github_host, "gitlab": gitlab_host, "bitbucket": "bitbucket.org"}[target.platform]
+    host = re.sub(r"^https?://", "", (host or "").strip()).rstrip("/").lower()
+    return target.platform, host
+
+
 def _for_check_snapshot(
     target: RepoTarget,
     tokens: dict[str, str],
@@ -3188,6 +3202,21 @@ def process_repo(
                 extended_timeout=clone_extended_timeout,
             )
 
+        # Repo identity: from the untouched clone, before any checkout/branch selection and before redaction.
+        # The remote is built from host + full_name, never from the tokenised clone URL.
+        id_platform, id_host = _id_platform_host(target, github_host, gitlab_host)
+        ids = repo_id.compute(
+            str(clone_path) if target.vcs == "git" else None,
+            remote=f"{id_host}/{target.full_name}" if id_host else None,
+            host=id_host or None,
+            default_branch=row["default_branch"] if row["default_branch"] != "not_collected_offline" else None,
+            vcs=target.vcs,
+        )
+        row["platform"], row["host"] = id_platform, id_host
+        for key in repo_id.FIELDS:
+            row[key] = "" if ids[key] is None else ids[key]
+        id_fields = {"platform": id_platform, "host": id_host, **{k: row[k] for k in repo_id.FIELDS}}
+
         if target.platform != "local":
             row["measured_branch"] = (
                 row["default_branch"]
@@ -3296,6 +3325,7 @@ def process_repo(
             write_json(git_dir / "hg_stats.json", git_stats)
         else:
             git_stats = aggregate_git_stats(clone_path)
+        git_stats.update(id_fields)
         write_json(git_dir / "git_stats.json", git_stats)
         row["total_commits"] = git_stats["total_commits"]
         if target.platform == "local":
@@ -3594,6 +3624,7 @@ def process_repo(
                 "default_branch": row.get("default_branch", ""),
                 "size_kb": row.get("size_kb", ""),
                 "extract_error": row.get("error", ""),
+                **{k: row.get(k, "") for k in ("repo_uid", "source_key", "id_version", "uid_basis", "uid_branch", "root_count")},
             },
             log=log,
         )

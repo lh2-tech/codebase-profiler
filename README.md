@@ -150,6 +150,17 @@ python clone_all_repos.py --bitbucket-workspace my-workspace   # clones into <re
 
 **Merged PRs.** When the platform API reports no merged PRs/MRs for a repository, the count falls back to git history: numbered markers (GitHub merges, Bitbucket "Merged in … (pull request #N)", GitLab "See merge request !N", Azure DevOps "Merged PR N: title" (merge or squash, told apart by the parent count) and its TFS/VSTS form "Merge pull request N from <branch> into <target>", `(#N)` squash commits) plus every other merge commit. Each record in `merged_prs_detected_from_git.json` says which `platform` its wording came from. Only the measured branch is scanned (the branch with the most recent commit, which the run checks out before measuring; see `measured_branch`), so merges made only on other branches are not counted.
 
+### Repo identity columns
+
+Eight columns are appended after the last duplicate column of `summary.csv` (computed by `repo_id.py`, spec v1; golden vectors in `repo_id_vectors.json`, tested by `test_repo_id.py`):
+
+- `platform`, `host`: from the run's own settings (`github`/`--github-host`, `gitlab`/`--gitlab-host`, `bitbucket`/`bitbucket.org`). Blank for local/offline runs and for hg/svn/p4/plastic; never guessed.
+- `repo_uid`: `r1-` + 32 hex of the sorted root commits of the declared `default_branch` (never `measured_branch`). Blank when `uid_basis` is not `roots`.
+- `source_key`: `s1-` + 32 hex of `host/path` (GitHub `owner/repo`, GitLab full namespace, Bitbucket `workspace/slug`). Built from host + full name, never from the tokenised clone URL. Blank without a platform host.
+- `id_version` (`1`), `uid_basis` (`roots`, `shallow`, `empty` or `non-git`), `uid_branch` (the branch the roots were read from), `root_count`.
+
+Ids are computed from the fresh clone before any checkout or branch selection. The same fields are written into `git/<slug>/git_stats.json` and into the `captured` rows of `for-check.csv` (`format_version` unchanged).
+
 ### PR-shape and code-structure columns
 
 Aggregate-only columns added to `summary.csv` (implemented in `code_metrics.py`):
@@ -462,6 +473,7 @@ python extract_org_raw_data.py --ui
 |------|---------|
 | `extract_org_raw_data.py` | CLI extractor |
 | `extract_ui.py` | Browser UI |
+| `repo_id.py` | Repo identity (`repo_uid`, `source_key`, ...) shared with the other LH2 tools; do not edit here without updating the spec |
 | `commit_dedup.py` | Commit-hash comparison between repos: hash files, duplicate % columns, `duplicates.csv` |
 | `hg_metrics.py` | Mercurial history stats, per-changeset churn, working-tree export |
 | `p4_metrics.py` | Perforce history stats, per-changelist churn, head-revision sync, local-workspace lookup and check |

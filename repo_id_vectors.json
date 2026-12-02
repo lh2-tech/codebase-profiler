@@ -1,0 +1,220 @@
+{
+ "id_version": "1",
+ "source": [
+  {
+   "name": "github https",
+   "input": {
+    "remote": "https://github.com/Acme/Widgets.git"
+   },
+   "host": "github.com",
+   "path": "acme/widgets",
+   "source_key": "s1-2445b77290b019afbf3b4791d0b5c993"
+  },
+  {
+   "name": "github scp",
+   "input": {
+    "remote": "git@github.com:acme/widgets.git"
+   },
+   "host": "github.com",
+   "path": "acme/widgets",
+   "source_key": "s1-2445b77290b019afbf3b4791d0b5c993"
+  },
+  {
+   "name": "github ssh url + port",
+   "input": {
+    "remote": "ssh://git@github.com:22/acme/widgets"
+   },
+   "host": "github.com",
+   "path": "acme/widgets",
+   "source_key": "s1-2445b77290b019afbf3b4791d0b5c993"
+  },
+  {
+   "name": "github mixed case + trailing slash",
+   "input": {
+    "remote": "HTTPS://GitHub.com/ACME/Widgets/"
+   },
+   "host": "github.com",
+   "path": "acme/widgets",
+   "source_key": "s1-2445b77290b019afbf3b4791d0b5c993"
+  },
+  {
+   "name": "github token in url",
+   "input": {
+    "remote": "https://x-access-token:TOKEN@github.com/acme/widgets.git"
+   },
+   "host": "github.com",
+   "path": "acme/widgets",
+   "source_key": "s1-2445b77290b019afbf3b4791d0b5c993"
+  },
+  {
+   "name": "github bare path + host",
+   "input": {
+    "remote": "Acme/Widgets",
+    "host": "GitHub.com"
+   },
+   "host": "github.com",
+   "path": "acme/widgets",
+   "source_key": "s1-2445b77290b019afbf3b4791d0b5c993"
+  },
+  {
+   "name": "github url deeper than repo",
+   "input": {
+    "remote": "https://github.com/acme/widgets/tree/main"
+   },
+   "host": "github.com",
+   "path": "acme/widgets",
+   "source_key": "s1-2445b77290b019afbf3b4791d0b5c993"
+  },
+  {
+   "name": "gitlab subgroup",
+   "input": {
+    "remote": "https://gitlab.com/Group/Sub/Repo.git"
+   },
+   "host": "gitlab.com",
+   "path": "group/sub/repo",
+   "source_key": "s1-d2931a8d120d8262cf0d902bf0d25095"
+  },
+  {
+   "name": "gitlab self-hosted",
+   "input": {
+    "remote": "git@git.corp.example.com:grp/sub/repo.git"
+   },
+   "host": "git.corp.example.com",
+   "path": "grp/sub/repo",
+   "source_key": "s1-b351bb36464b01517ac37bef446a56a5"
+  },
+  {
+   "name": "gitlab self-hosted bare path + host",
+   "input": {
+    "remote": "grp/sub/repo",
+    "host": "git.corp.example.com"
+   },
+   "host": "git.corp.example.com",
+   "path": "grp/sub/repo",
+   "source_key": "s1-b351bb36464b01517ac37bef446a56a5"
+  },
+  {
+   "name": "bitbucket workspace/slug",
+   "input": {
+    "remote": "https://bitbucket.org/WS/Slug.git"
+   },
+   "host": "bitbucket.org",
+   "path": "ws/slug",
+   "source_key": "s1-af096b2240aeea9f53b9376baef2ceee"
+  },
+  {
+   "name": "bitbucket with user@",
+   "input": {
+    "remote": "https://user@bitbucket.org/ws/slug.git"
+   },
+   "host": "bitbucket.org",
+   "path": "ws/slug",
+   "source_key": "s1-af096b2240aeea9f53b9376baef2ceee"
+  },
+  {
+   "name": "local folder",
+   "input": {
+    "remote": "/Users/me/code/widgets"
+   },
+   "host": null,
+   "path": null,
+   "source_key": null
+  },
+  {
+   "name": "relative folder",
+   "input": {
+    "remote": "widgets"
+   },
+   "host": null,
+   "path": null,
+   "source_key": null
+  },
+  {
+   "name": "file url",
+   "input": {
+    "remote": "file:///srv/git/widgets.git"
+   },
+   "host": null,
+   "path": null,
+   "source_key": null
+  },
+  {
+   "name": "bare path no host",
+   "input": {
+    "remote": "acme/widgets"
+   },
+   "host": null,
+   "path": null,
+   "source_key": null
+  },
+  {
+   "name": "empty",
+   "input": {
+    "remote": ""
+   },
+   "host": null,
+   "path": null,
+   "source_key": null
+  }
+ ],
+ "uid": [
+  {
+   "name": "one root",
+   "roots": [
+    "0d6afb6fab4d3b7dd8d46dbf6cc15498a4106a1c"
+   ],
+   "repo_uid": "r1-90eff70b129194ff7802a6bd19891fd0"
+  },
+  {
+   "name": "two roots, any order, dup, mixed case",
+   "roots": [
+    "8442FF88A97D0F69C21BE33D59CA0742AD730919",
+    "0d6afb6fab4d3b7dd8d46dbf6cc15498a4106a1c",
+    "0d6afb6fab4d3b7dd8d46dbf6cc15498a4106a1c"
+   ],
+   "repo_uid": "r1-bf5020a1e938245d488b9786ed697381"
+  },
+  {
+   "name": "no roots",
+   "roots": [],
+   "repo_uid": null
+  }
+ ],
+ "git_fixtures": {
+  "one_root": {
+   "repo_uid": "r1-90eff70b129194ff7802a6bd19891fd0",
+   "uid_basis": "roots",
+   "uid_branch": "main",
+   "root_count": 1
+  },
+  "same_clone": {
+   "same_uid_as": "one_root"
+  },
+  "orphan_extra": {
+   "same_uid_as": "one_root",
+   "note": "extra orphan gh-pages branch must not change the uid"
+  },
+  "bare": {
+   "same_uid_as": "one_root",
+   "note": "bare clone"
+  },
+  "two_roots": {
+   "repo_uid": "r1-bf5020a1e938245d488b9786ed697381",
+   "uid_basis": "roots",
+   "uid_branch": "main",
+   "root_count": 2
+  },
+  "empty": {
+   "repo_uid": null,
+   "uid_basis": "empty",
+   "uid_branch": null,
+   "root_count": 0
+  },
+  "shallow": {
+   "repo_uid": null,
+   "uid_basis": "shallow",
+   "uid_branch": null,
+   "root_count": 0
+  }
+ }
+}
