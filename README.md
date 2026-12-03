@@ -159,7 +159,7 @@ Eight columns are appended after the last duplicate column of `summary.csv` (com
 - `source_key`: `s1-` + 32 hex of `host/path` (GitHub `owner/repo`, GitLab full namespace, Bitbucket `workspace/slug`). Built from host + full name, never from the tokenised clone URL. Blank without a platform host.
 - `id_version` (`1`), `uid_basis` (`roots`, `shallow`, `empty` or `non-git`), `uid_branch` (the branch the roots were read from), `root_count`.
 
-Ids are computed from the fresh clone before any checkout or branch selection. The same fields are written into `git/<slug>/git_stats.json` and into the `captured` rows of `for-check.csv` (`format_version` unchanged).
+Ids are computed from the fresh clone before any checkout or branch selection. The same fields are written into `git/<slug>/git_stats.json`.
 
 ### PR-shape and code-structure columns
 
@@ -308,13 +308,12 @@ How it differs from Git:
 Results are written to `./outputs/raw-extracts/` on your computer (mounted into the container). Each run produces:
 
 - `summary.csv` (+ `summary.xlsx` and `project_compiled.xlsx`, colour-coded, when `openpyxl` is installed; see [Flagged duplicates](#flagged-duplicates-and-the-colour-coded-workbooks))
-- `for-check.csv`, also the second sheet (`for-check`) of `summary.xlsx` — platform-side facts for the checker (see below)
 - `duplicates.csv` — which repos of the run share commits (see [Duplicate commits](#duplicate-commits-duplicatescsv)); only when the comparison ran
 - metadata JSON under `api/` and `git/`, including `git/<org__repo>/commit_hashes.txt.gz` (commit hashes only)
 - a timestamped zip beside the run folder
 
 ```
-summary.csv  duplicates.csv  for-check.csv  job.json  manifest.json  repos.json
+summary.csv  duplicates.csv  job.json  manifest.json  repos.json
 api/<org__repo>/    repo.json languages.json contributors.json merged_prs.json ...
 git/<org__repo>/    git_stats.json commits.jsonl scc.json ... commit_hashes.txt.gz commit_loc.txt.gz pr_signals.json
 logs/
@@ -366,37 +365,6 @@ PRs are found by their merge/squash commit in history (the same markers as the m
 - `project_compiled.xlsx`, sheet `project compiled`: one row per repo (project, language, LOC, PRs, commits, contributors, the duplicate columns, open source, vibe coded). Every repo positive for **duplicate** (orange), **open source** (blue: repo share above 0 or any PR affected) or **vibe coded** (green: any LLM signal or any PR affected) has that signal's cells coloured; the `repo` cell takes one colour (duplicate, then open source, then vibe coded). Failed repos are never coloured. Column Z holds the colour key and, under it, "How to read the cells" (the `value,PRs affected,>50%:N` format, `-` for LLM off, blank vs `0` duplicate values).
 - In both workbooks the headers of `open_source_loc_pct`, `vibe_code_signals` and the six duplicate columns carry a hover note with the column's full definition, so the sheets can be read without this README.
 
-### for-check.csv
-
-An extract cannot say what it *should* contain. For GitHub/GitLab repos the tool therefore asks the platform for facts
-that git history cannot give back, just before and just after each repo is processed, and records them in long format
-(`repo,section,key,value`):
-
-| Section | Content |
-|---|---|
-| `meta` | platform, host, started/finished timestamps |
-| `counts_before` / `counts_after` | PRs/MRs, issues, labels, milestones, releases, branches, tags, commits, comments, collaborators, size |
-| `ref_before` / `ref_after` | branches, tags, PR/MR head refs with sha (`git ls-remote`; the token travels in the environment, not argv). `ref_after` lists only refs that changed since `ref_before` (`deleted` = gone) |
-| `captured` | what this tool recorded: commits, `measured_branch`, `commits_default_branch`, merged PRs and `merged_prs_source`, contributors, default branch, size |
-| `file` | every file written under `api/<repo>/` and `git/<repo>/`, with size |
-| `error` | anything that could not be collected (status or category only, never response bodies) |
-
-Unknown stays blank (e.g. collaborators need admin, or GitLab hides a count above 10,000 items); collection never fails
-the extract. Bitbucket gets refs only; local/offline clones get `captured` only (the skip is noted in `meta`). Skip the
-whole thing with `--no-for-check`. Per-repo facts live in `api/<repo>/for_check.json`, so `--resume` keeps them; repos
-that are not part of the current run are left out of the CSV.
-
-Reading the numbers (what is and is not comparable):
-
-- **Commits.** `counts_*.commits` is the platform's default-branch history. `captured.commits` is the *measured* branch
-  (the most recently committed one), so compare `counts_*.commits` with `captured.commits_default_branch`; the two
-  `captured` commit numbers only match when `measured_branch` equals `default_branch`.
-- **Merged PRs.** `counts_*.prs` is every PR/MR; `counts_*.merged_prs` is merged only and is the one to compare with
-  `captured.merged_prs`. When `merged_prs_source` is `git`, the platform was not asked (local run: `merged_prs` blank)
-  and the merge/squash markers found in history are in `captured.local_merges` instead; they are merge commits, not
-  pull requests, and undercount squash/rebase workflows. On GitHub, GitLab and Bitbucket `merged_prs` is always the
-  platform's count (0 stays 0) and `local_merges` is blank.
-
 #### `merged_prs` and `local_merges` in `summary.csv`
 
 | How the PRs were counted | `merged_prs` | `local_merges` |
@@ -405,16 +373,7 @@ Reading the numbers (what is and is not comparable):
 | An offline / local run (`--offline`, `--local-repos-dir`, Mercurial, Perforce) | blank: the platform was not asked | merge and squash commits (Perforce: integration changelists) |
 
 A merge commit is not a pull request (a local `git merge` or `git pull` makes one too), so the two never share a column.
-- **People.** `collaborators` (platform members, needs admin) and `contributors` (authors recorded by the tool) are
-  different populations: do not expect them to be equal.
-- **Before snapshot.** To halve the API budget, `counts_before` is a light snapshot (`counts_before_scope=light`):
-  comment counts, collaborators and (GitLab) labels/milestones/releases are only taken in `counts_after`.
-
-Privacy: branch and tag names can carry client names, ticket ids or secrets, so by default they are replaced by a
-digest (`refs/heads/h-<12 hex>`; sha and ref type are kept, PR/MR head refs are only numbers). `--for-check-refs names`
-writes them verbatim, `--for-check-refs none` writes no ref rows. The digest is unsalted: it hides names from a reader
-but a short guessable name (`main`, `develop`) can be recomputed. `summary.xlsx` holds at most 1,000,000 for-check rows
-(the CSV keeps everything); cells starting with `= + - @` are stored as text.
+`summary.xlsx` cells starting with `= + - @` are stored as text.
 
 Every git command run against a client repo disables repo-supplied hooks and `core.fsmonitor`, so a hook shipped in an
 archive cannot execute. `--github-host` / `--gitlab-host` must be a bare host (`host[:port]`; GitLab also accepts
@@ -422,12 +381,12 @@ archive cannot execute. `--github-host` / `--gitlab-host` must be a bare host (`
 
 ### Compatibility with Squirrel
 
-Squirrel (`stages.py`) reads `summary.csv` by header name (`loc`, `commits`, `merged_prs`) and passes `--no-for-check`.
+Squirrel (`stages.py`) reads `summary.csv` by header name (`loc`, `commits`, `merged_prs`) and may still pass `--no-for-check`.
 `local_merges` sits right after `merged_prs` but only appears in runs with no hosting platform (it is omitted from the CSV/XLSX on GitHub, GitLab and Bitbucket runs); an offline run leaves `merged_prs` blank (unknown) instead of putting the merge-commit
 count there, so a reader that compares it with a delivery's PR metadata no longer counts merge commits as missing PRs.
-`summary.csv` gains a `subgroup` column right after `org` (GitLab: the path between group and repo, e.g. `mobile-apps` or `a/b`; Bitbucket: the project name; GitHub: blank), so same-named repos in different subgroups keep separate rows. Squirrel reads by header name, so this does not affect it. Existing columns are otherwise untouched (the three duplicate columns are only appended at the end) and `--no-for-check` skips both `for-check.csv` and the xlsx sheet.
-`--no-for-check` and `--for-check-refs` exist only in profilers that include for-check; an older profiler rejects the
-flag (argparse "unrecognized arguments"), so pin Squirrel to a profiler version that has it.
+`summary.csv` gains a `subgroup` column right after `org` (GitLab: the path between group and repo, e.g. `mobile-apps` or `a/b`; Bitbucket: the project name; GitHub: blank), so same-named repos in different subgroups keep separate rows. Squirrel reads by header name, so this does not affect it. Existing columns are otherwise untouched (the three duplicate columns are only appended at the end).
+
+The for-check output (`for-check.csv`, the `for-check` sheet of `summary.xlsx`, per-repo `for_check.json`) was removed. `--no-for-check` and `--for-check-refs` are still accepted as deprecated no-ops, so existing callers keep working.
 
 ### Tamper evidence (always on)
 
@@ -481,7 +440,7 @@ python extract_org_raw_data.py --ui
 | `test_*.py` | Unit tests (`python -m unittest discover -p "test_*.py"`); the Mercurial and Perforce ones start a throw-away `hg` repo or local `p4d` and skip when the tool is missing |
 | `p4-workspaces/`, `hg-repos/`, `repos/` | Default mount points for your own workspaces and clones (contents are git-ignored) |
 | `count_merged_prs.py` | GitHub/GitLab API helpers |
-| `for_check.py` | for-check.csv: platform-side counts/refs + summary.xlsx writer |
+| `summary_xlsx.py` | summary.xlsx writer (the `summary` sheet, highlighting) |
 | `github_app_auth.py` | GitHub App authentication |
 | `docker-compose.yml` | One-command startup |
 | `Dockerfile` | Self-contained runtime image |

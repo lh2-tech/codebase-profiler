@@ -167,7 +167,7 @@ class TestTrees(SvnRepoCase):
 class TestCliEndToEnd(SvnRepoCase):
     def run_cli(self, *extra: str, urls=None) -> Path:
         out = Path(tempfile.mkdtemp(dir=self.tmp.name))
-        cmd = [sys.executable, str(Path(ex.__file__)), "--output-dir", str(out), "--no-for-check", *extra]
+        cmd = [sys.executable, str(Path(ex.__file__)), "--output-dir", str(out), *extra]
         for u in urls or [self.trunk]:
             cmd += ["--svn-url", u]
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)

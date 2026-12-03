@@ -39,7 +39,7 @@ UI_LOG_LOCK = threading.Lock()
 # half-written (U2).
 ZIP_LOCK = threading.Lock()
 
-import for_check  # noqa: E402
+import summary_xlsx  # noqa: E402
 import p4_metrics  # noqa: E402
 import plastic_metrics  # noqa: E402
 import svn_metrics  # noqa: E402
@@ -547,8 +547,8 @@ def set_state(**updates: Any) -> None:
 
 
 def csv_to_xlsx(csv_path: Path) -> Path | None:
-    """summary.xlsx with a "summary" sheet and, when for-check.csv sits beside it, a "for-check" sheet."""
-    xlsx = for_check.write_workbook(csv_path)
+    """summary.xlsx with a "summary" sheet (duplicate highlighting) and the project-compiled workbook."""
+    xlsx = summary_xlsx.write_workbook(csv_path)
     highlight.write_project_compiled(csv_path)
     return xlsx
 

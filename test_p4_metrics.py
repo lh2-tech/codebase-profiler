@@ -384,7 +384,7 @@ class P4AuthAndEndToEndTests(unittest.TestCase):
             env.pop(k, None)
         return subprocess.run(
             [sys.executable, str(Path(ex.__file__)), "--p4-port", self.srv.port, "--p4-user", "alice",
-             "--p4-path", "//depot/main", "--output-dir", str(out), "--no-for-check", *extra],
+             "--p4-path", "//depot/main", "--output-dir", str(out), *extra],
             capture_output=True, text=True, env=env, timeout=300,
         )
 
@@ -433,7 +433,7 @@ class P4AuthAndEndToEndTests(unittest.TestCase):
             env.pop(k, None)
         proc = subprocess.run(
             [sys.executable, str(Path(ex.__file__)), "--p4-port", self.srv.port, "--p4-user", "alice",
-             "--p4-path", "//depot/main", "--p4-path", "//depot/rel", "--output-dir", str(out), "--no-for-check"],
+             "--p4-path", "//depot/main", "--p4-path", "//depot/rel", "--output-dir", str(out)],
             capture_output=True, text=True, env=env, timeout=300,
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)

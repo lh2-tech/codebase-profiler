@@ -233,7 +233,7 @@ class TestCliEndToEnd(PlasticStubCase):
         env = {**os.environ, "PLASTIC_PASSWORD": "S3cret!"}
         proc = subprocess.run(
             [sys.executable, str(Path(ex.__file__)), "--plastic-server", "localhost:8087", "--plastic-user", "alice",
-             "--plastic-repo", "game", "--output-dir", str(out), "--no-for-check", *extra],
+             "--plastic-repo", "game", "--output-dir", str(out), *extra],
             capture_output=True, text=True, env=env, timeout=300,
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
