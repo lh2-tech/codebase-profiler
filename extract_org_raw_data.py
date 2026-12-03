@@ -59,11 +59,11 @@ import svn_metrics
 import vcs_extra
 from code_metrics import PR_FIELDS, STRUCTURE_FIELDS, pr_tier_metrics, structure_metrics
 import commit_dedup
-import for_check
 import highlight
 import integrity
 import pr_signals
 import repo_id
+import summary_xlsx
 from count_merged_prs import (
     GITHUB_RATE_LIMIT_WAIT_SECONDS,
     github_api,
@@ -2933,43 +2933,6 @@ def _id_platform_host(target: "RepoTarget", github_host: str, gitlab_host: str) 
     return target.platform, host
 
 
-def _for_check_snapshot(
-    target: RepoTarget,
-    tokens: dict[str, str],
-    github_token_name: str,
-    gitlab_token_name: str,
-    bitbucket_token_name: str,
-    github_token_fn: Callable[[], str] | None,
-    github_host: str,
-    gitlab_host: str,
-    *,
-    bitbucket_email_name: str = DEFAULT_BITBUCKET_EMAIL_NAME,
-    light: bool = False,
-    ref_mode: str = for_check.DEFAULT_REF_MODE,
-) -> dict[str, Any]:
-    """Platform-side counts/refs for for-check.csv. Never raises: failures become error rows."""
-    if target.platform == "local":
-        return for_check.skipped("local clone: no platform source, platform facts not collected")
-    try:
-        if target.platform == "github":
-            token = github_token_fn() if github_token_fn else tokens[github_token_name]
-            host = github_host
-        elif target.platform == "gitlab":
-            token = tokens[gitlab_token_name]
-            host = gitlab_host
-        else:
-            token = tokens[bitbucket_token_name]
-            host = "bitbucket.org"
-        return for_check.snapshot(
-            target.platform, target.full_name, token=token, host=host,
-            project_id=target.meta.get("id") if target.platform == "gitlab" else None,
-            email=tokens.get(bitbucket_email_name, "") if target.platform == "bitbucket" else "",
-            light=light, ref_mode=ref_mode,
-        )
-    except Exception as exc:
-        return for_check.unavailable(f"snapshot: {type(exc).__name__}: {exc}"[:300])
-
-
 def collect_commit_hashes_hg(repo: Path, dest: Path, log: logging.Logger) -> int | None:
     """Mercurial twin of ``collect_commit_hashes``: every changeset node (40-hex), hashes only.
 
@@ -3154,8 +3117,6 @@ def process_repo(
     clone_timeout: int = DEFAULT_CLONE_TIMEOUT_SECONDS,
     clone_retries: int = DEFAULT_CLONE_RETRIES,
     clone_extended_timeout: int = DEFAULT_CLONE_EXTENDED_TIMEOUT_SECONDS,
-    for_check_enabled: bool = True,
-    for_check_ref_mode: str = for_check.DEFAULT_REF_MODE,
     commit_hashes_enabled: bool = True,
 ) -> dict[str, Any]:
     org = target.org
@@ -3206,22 +3167,6 @@ def process_repo(
     # PR-tier percentages exist only when the platform API supplied PR detail;
     # git-history and local runs leave them blank rather than guessing.
     pr_tiers: tuple[dict[str, Any], list[dict[str, Any]]] | None = None
-    # for-check needs to know which merged_prs count the checker is looking at: the platform API, or the
-    # merge/squash markers recovered from git history (which undercount squash-and-rebase workflows).
-    merged_source = "git" if target.platform == "local" else "api"
-    commits_default_branch: Any = ""
-
-    fc_started = for_check.now()
-    fc_before = (
-        _for_check_snapshot(
-            target, tokens, github_token_name, gitlab_token_name, bitbucket_token_name,
-            github_token_fn, github_host, gitlab_host, light=True, ref_mode=for_check_ref_mode,
-            bitbucket_email_name=bitbucket_email_name,
-        )
-        if for_check_enabled
-        else None
-    )
-
     try:
         if target.platform == "github":
             token = github_token_fn() if github_token_fn else tokens[github_token_name]
@@ -3457,26 +3402,6 @@ def process_repo(
         git_stats.update(id_fields)
         write_json(git_dir / "git_stats.json", git_stats)
         row["total_commits"] = git_stats["total_commits"]
-        if target.platform == "local":
-            commits_default_branch = git_stats["total_commits"]
-            if row["measured_branch"] != row["default_branch"]:
-                # the default branch's own history, so the checker can still compare like with like
-                commits_default_branch = ""
-                for ref in (f"refs/heads/{row['default_branch']}", f"refs/remotes/origin/{row['default_branch']}"):
-                    try:
-                        counted = run_git(clone_path, "rev-list", "--count", ref).strip()
-                    except Exception:  # noqa: BLE001 - that ref does not exist in this clone
-                        continue
-                    if counted.isdigit():
-                        commits_default_branch = int(counted)
-                        break
-        elif row["default_branch"]:
-            # counts_*.commits is the platform's default-branch history, while total_commits is the measured
-            # branch: this is the same-basis number for the checker to compare against.
-            counted = run_git(
-                clone_path, "rev-list", "--count", f"refs/remotes/origin/{row['default_branch']}"
-            ).strip()
-            commits_default_branch = int(counted) if counted.isdigit() else ""
         row["first_commit"] = git_stats["first_commit"] or ""
         row["last_commit_date"] = git_stats["last_commit"] or ""
         row["span_days"] = (
@@ -3725,38 +3650,6 @@ def process_repo(
                     target.full_name,
                     exc,
                 )
-
-    if fc_before is not None:
-        fc_after = _for_check_snapshot(
-            target, tokens, github_token_name, gitlab_token_name, bitbucket_token_name,
-            github_token_fn, github_host, gitlab_host, ref_mode=for_check_ref_mode,
-            bitbucket_email_name=bitbucket_email_name,
-        )
-        for_check.save_repo(
-            api_dir,
-            platform=target.platform,
-            host={"github": github_host, "gitlab": gitlab_host, "bitbucket": "bitbucket.org"}.get(
-                target.platform, ""
-            ),
-            started_at=fc_started,
-            before=fc_before,
-            after=fc_after,
-            captured={
-                "repo": target.full_name,
-                "commits": row.get("total_commits", ""),
-                "measured_branch": row.get("measured_branch", ""),
-                "commits_default_branch": commits_default_branch,
-                "merged_prs": row.get("merged_prs", ""),
-                "local_merges": row.get("local_merges", ""),
-                "merged_prs_source": merged_source,
-                "contributors": row.get("contributor_count", ""),
-                "default_branch": row.get("default_branch", ""),
-                "size_kb": row.get("size_kb", ""),
-                "extract_error": row.get("error", ""),
-                **{k: row.get(k, "") for k in ("repo_uid", "source_key", "id_version", "uid_basis", "uid_branch", "root_count")},
-            },
-            log=log,
-        )
 
     return row
 
@@ -4384,14 +4277,12 @@ def main() -> int:
     parser.add_argument(
         "--no-for-check",
         action="store_true",
-        help="Skip for-check.csv (platform-side counts/refs recorded before and after each repo)",
+        help="Deprecated, ignored (kept so existing callers keep working; for-check output was removed)",
     )
     parser.add_argument(
         "--for-check-refs",
-        choices=for_check.REF_MODES,
-        default=for_check.DEFAULT_REF_MODE,
-        help="Branch/tag names in for-check.csv: 'hash' (default; sha and ref type kept, name replaced by a "
-        "digest), 'names' (verbatim; may expose client names or ticket ids) or 'none' (no ref rows)",
+        default="hash",
+        help="Deprecated, ignored (kept so existing callers keep working; for-check output was removed)",
     )
     parser.add_argument(
         "--integrity-challenge",
@@ -4803,8 +4694,6 @@ def main() -> int:
             clone_timeout=args.clone_timeout,
             clone_retries=args.clone_retries,
             clone_extended_timeout=args.clone_extended_timeout,
-            for_check_enabled=not args.no_for_check,
-            for_check_ref_mode=args.for_check_refs,
             commit_hashes_enabled=dedup_enabled,
         ),
     )
@@ -4823,15 +4712,12 @@ def main() -> int:
     summary_path = checkpoint.summary_path
     if any(t.vcs in ("hg", "p4", "plastic", "svn") for t in all_targets):
         vcs_extra.write_run_csv(run_dir, vcs_extra.load_run_records(run_dir))
-    if not args.no_for_check and for_check.write_run_csv(run_dir) is None:
-        log.warning("for-check.csv could not be written")
     try:
-        for_check.write_workbook(summary_path, include_for_check=not args.no_for_check)
+        summary_xlsx.write_workbook(summary_path)
         highlight.write_project_compiled(summary_path)
     except Exception:
         # The workbook is a convenience copy of summary.csv; it must not stop failures.json and the zip.
-        log.exception("summary.xlsx could not be written; summary.csv%s is unaffected",
-                      "" if args.no_for_check else " and for-check.csv are")
+        log.exception("summary.xlsx could not be written; summary.csv is unaffected")
     failures = [
         {
             "org": row.get("org"),

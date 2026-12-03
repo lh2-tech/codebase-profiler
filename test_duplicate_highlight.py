@@ -314,11 +314,11 @@ class WorkbookTests(unittest.TestCase):
 
     def test_summary_workbook_marks_duplicate_rows_and_majority_cells(self):
         import openpyxl
-        import for_check
+        import summary_xlsx
 
         with tempfile.TemporaryDirectory() as tmp:
             path = self._summary(Path(tmp))
-            xlsx = for_check.write_workbook(path, include_for_check=False)
+            xlsx = summary_xlsx.write_workbook(path)
             sheet = openpyxl.load_workbook(xlsx)["summary"]
             header = [c.value for c in sheet[1]]
             col = {n: i + 1 for i, n in enumerate(header)}
@@ -337,10 +337,10 @@ class WorkbookTests(unittest.TestCase):
 
     def test_summary_workbook_headers_explain_the_cell_format(self):
         import openpyxl
-        import for_check
+        import summary_xlsx
 
         with tempfile.TemporaryDirectory() as tmp:
-            xlsx = for_check.write_workbook(self._summary(Path(tmp)), include_for_check=False)
+            xlsx = summary_xlsx.write_workbook(self._summary(Path(tmp)))
             sheet = openpyxl.load_workbook(xlsx)["summary"]
             notes = {c.value: c.comment.text for c in sheet[1] if c.comment}
             self.assertIn("PRs affected", notes["open_source_loc_pct"])
