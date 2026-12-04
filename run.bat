@@ -28,18 +28,9 @@ if not exist ".venv\Scripts\python.exe" (
 
 rem scc (line counts): use the one on PATH, else download it once into .tools
 where scc >nul 2>nul
-if errorlevel 1 (
-  if not exist ".tools\scc.exe" (
-    echo downloading scc ...
-    set "SCC_ARCH=x86_64"
-    if /i "%PROCESSOR_ARCHITECTURE%"=="ARM64" set "SCC_ARCH=arm64"
-    if not exist ".tools" mkdir ".tools"
-    curl -fsSL "https://github.com/boyter/scc/releases/download/v3.7.0/scc_Windows_%SCC_ARCH%.zip" -o ".tools\scc.zip" || (echo scc download failed. Install it manually: winget install -e --id boyter.scc & pause & exit /b 1)
-    tar -xf ".tools\scc.zip" -C ".tools" scc.exe || (echo could not unpack scc. & pause & exit /b 1)
-    del ".tools\scc.zip" >nul 2>nul
-  )
-  set "PATH=%~dp0.tools;%PATH%"
-)
+if errorlevel 1 call :getscc || exit /b 1
+where scc >nul 2>nul
+if errorlevel 1 set "PATH=%~dp0.tools;%PATH%"
 
 if not exist "tokens" if not exist "secrets\tokens" (
   echo note: no tokens file - copy tokens.example to tokens and fill it, or paste a token in the UI.
@@ -87,4 +78,16 @@ echo %~2 not found - installing with winget ...
 where winget >nul 2>nul || (echo winget is not available. Install %~2 manually, then double-click again. & pause & exit /b 1)
 winget install -e --id %1 --silent --accept-package-agreements --accept-source-agreements
 if errorlevel 1 (echo Could not install %~2 automatically. Install it manually, then double-click again. & pause & exit /b 1)
+exit /b 0
+
+:getscc
+if exist ".tools\scc.exe" exit /b 0
+echo downloading scc ...
+rem (a label, not an if-block: %SCC_ARCH% must expand after it is set)
+set "SCC_ARCH=x86_64"
+if /i "%PROCESSOR_ARCHITECTURE%"=="ARM64" set "SCC_ARCH=arm64"
+if not exist ".tools" mkdir ".tools"
+curl -fsSL "https://github.com/boyter/scc/releases/download/v3.7.0/scc_Windows_%SCC_ARCH%.zip" -o ".tools\scc.zip" || (echo scc download failed. Install it manually: winget install -e --id boyter.scc & pause & exit /b 1)
+tar -xf ".tools\scc.zip" -C ".tools" scc.exe || (echo could not unpack scc. & pause & exit /b 1)
+del ".tools\scc.zip" >nul 2>nul
 exit /b 0
