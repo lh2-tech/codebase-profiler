@@ -893,6 +893,7 @@ def page() -> str:
   .repo-picker { max-height:240px; overflow:auto; border:1px solid var(--border); border-radius:12px; padding:10px; background:transparent; }
   .repo-option { display:flex; align-items:flex-start; gap:8px; padding:6px 4px; font-size:14px; font-family:var(--mono); }
   .repo-option input { margin-top:3px; }
+  .repo-option.hidden { display:none; }
   .picker-empty { color:var(--muted); font-size:14px; padding:8px 4px; }
   .picker-loading { color:var(--accent); font-size:14px; padding:8px 4px; font-weight:500; }
   button.is-loading { opacity:.8; cursor:wait; }
@@ -978,7 +979,8 @@ __DOCKER_NOTICE__
   </div>
   <div id="repo-picker-wrap" class="hidden">
     <label class="field" id="repo-selection-label">Repositories to include</label>
-    <div class="inline-actions"><button type="button" id="select-all-repos" class="secondary">Select all</button><button type="button" id="clear-repos" class="secondary">Clear</button></div>
+    <div class="inline-actions"><input type="search" id="repo-search" placeholder="Search repositories (space = all words)" autocomplete="off" spellcheck="false" style="flex:1;min-width:180px"><button type="button" id="search-repos" class="secondary">Search</button><button type="button" id="reset-repo-search" class="secondary">Show all</button></div>
+    <div class="inline-actions"><button type="button" id="select-all-repos" class="secondary">Select all</button><button type="button" id="clear-repos" class="secondary">Clear</button><span class="small" id="repo-search-count"></span></div>
     <div id="repo-picker" class="repo-picker"><p class="picker-empty">Load repositories to choose which ones to include.</p></div>
     <p class="notice" id="repo-selection-help">Leave all unchecked to include every repository discovered above (organisation mode). For accessible-repo loads, select the repos you want or use Select all.</p>
   </div>
@@ -1094,7 +1096,29 @@ function setButtonLoading(button, loading, idleText){
 function setRepoPickerControlsEnabled(enabled){
   document.querySelector('#select-all-repos').disabled=!enabled;
   document.querySelector('#clear-repos').disabled=!enabled;
+  document.querySelector('#search-repos').disabled=!enabled;
+  document.querySelector('#reset-repo-search').disabled=!enabled;
+  document.querySelector('#repo-search').disabled=!enabled;
 }
+function applyRepoSearch(){
+  const terms=document.querySelector('#repo-search').value.toLowerCase().split(' ').filter(Boolean);
+  const opts=[...document.querySelectorAll('#repo-picker .repo-option')];
+  let shown=0;
+  opts.forEach(o=>{
+    const t=o.textContent.toLowerCase();
+    const hit=terms.every(w=>t.includes(w));
+    o.classList.toggle('hidden', !hit);
+    if (hit) shown++;
+  });
+  const count=document.querySelector('#repo-search-count');
+  count.textContent=opts.length ? (terms.length ? shown+' of '+opts.length+' shown' : '') : '';
+  const picker=document.querySelector('#repo-picker');
+  let none=picker.querySelector('.picker-nomatch');
+  if (opts.length && !shown) {
+    if (!none) { none=document.createElement('p'); none.className='picker-empty picker-nomatch'; none.textContent='No repositories match this search.'; picker.appendChild(none); }
+  } else if (none) none.remove();
+}
+function visibleRepoBoxes(){ return [...document.querySelectorAll('#repo-picker .repo-option:not(.hidden) input[name="selected_repos"]')]; }
 function showRepoPickerLoading(message){
   const wrap=document.querySelector('#repo-picker-wrap');
   const picker=document.querySelector('#repo-picker');
@@ -1124,6 +1148,8 @@ function renderRepoPicker(items, emptyMessage){
     text.textContent=item.archived ? item.name+' (archived)' : item.name;
     label.appendChild(box); label.appendChild(text); picker.appendChild(label);
   });
+  document.querySelector('#repo-search').value='';
+  applyRepoSearch();
   wrap.classList.remove('hidden');
 }
 async function postDiscover(path, extra){
@@ -1553,8 +1579,12 @@ document.querySelector('#load-bitbucket-repos').addEventListener('click', loadHo
 document.querySelector('#load-gitlab-accessible').addEventListener('click', loadAccessibleGitlabProjects);
 document.querySelector('#github-org-select').addEventListener('change', loadHostedRepos);
 document.querySelector('#gitlab-group-select').addEventListener('change', loadHostedRepos);
-document.querySelector('#select-all-repos').addEventListener('click', ()=>document.querySelectorAll('input[name="selected_repos"]').forEach(el=>el.checked=true));
-document.querySelector('#clear-repos').addEventListener('click', ()=>document.querySelectorAll('input[name="selected_repos"]').forEach(el=>el.checked=false));
+document.querySelector('#select-all-repos').addEventListener('click', ()=>visibleRepoBoxes().forEach(el=>el.checked=true));
+document.querySelector('#clear-repos').addEventListener('click', ()=>visibleRepoBoxes().forEach(el=>el.checked=false));
+document.querySelector('#search-repos').addEventListener('click', applyRepoSearch);
+document.querySelector('#repo-search').addEventListener('input', applyRepoSearch);
+document.querySelector('#repo-search').addEventListener('keydown', e=>{ if (e.key==='Enter') { e.preventDefault(); applyRepoSearch(); } });
+document.querySelector('#reset-repo-search').addEventListener('click', ()=>{ document.querySelector('#repo-search').value=''; applyRepoSearch(); });
 document.querySelector('#refresh-resumable').addEventListener('click', loadResumableRuns);
 // Editing a token invalidates any orgs/repos loaded with the previous one.
 // Also provide real-time token format validation feedback.
