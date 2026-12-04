@@ -37,3 +37,4 @@ hg-repos/**/*
 !hg-repos/.gitkeep
 p4-workspaces/**/*
 !p4-workspaces/.gitkeep
+.tools/
