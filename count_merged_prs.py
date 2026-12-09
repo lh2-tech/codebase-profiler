@@ -33,9 +33,20 @@ log = logging.getLogger(__name__)
 _RETRYABLE_HTTP = frozenset({429, 502, 503, 504})
 _DEFAULT_HTTP_RETRIES = 6
 GITHUB_RATE_LIMIT_WAIT_SECONDS = 30 * 60
+# Fallback wait for a 429 that carries no Retry-After/RateLimit-Reset header: GitLab's per-minute window
+# resets within a minute, so a short wait is enough. The long wait is kept for repeated hits and for other hosts.
+_SHORT_RATE_LIMIT_WAIT_SECONDS = 60
+_SHORT_WAIT_ATTEMPTS = 3
 
 _GITHUB_RATE_LIMIT_LOCK = threading.Lock()
 _GITHUB_RATE_LIMIT_RESUME_AT = 0.0
+
+# Shared, cross-thread request spacing per host. gitlab.com free tier allows 100 requests/minute and
+# 5,000/hour (~83/min sustained); 0.75 s between requests (~80/min) stays under both however many workers run.
+# Override with GITLAB_MIN_REQUEST_INTERVAL_SECONDS (0 disables); self-hosted GitLab is not throttled by default.
+_GITLAB_COM_MIN_INTERVAL_SECONDS = 0.75
+_THROTTLE_LOCK = threading.Lock()
+_THROTTLE_NEXT_SLOT: dict[str, float] = {}
 
 
 _AUTH_HEADERS = ("authorization", "private-token")
@@ -104,6 +115,57 @@ def graphql_errors_are_rate_limit(errors: Any) -> bool:
     return False
 
 
+def _min_interval_seconds(host: str) -> float:
+    raw = os.environ.get("GITLAB_MIN_REQUEST_INTERVAL_SECONDS", "").strip()
+    if raw:
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            log.warning("ignoring invalid GITLAB_MIN_REQUEST_INTERVAL_SECONDS=%r", raw)
+    return _GITLAB_COM_MIN_INTERVAL_SECONDS if host.lower() == "gitlab.com" else 0.0
+
+
+def _throttle(url: str) -> None:
+    """Space requests to a rate-limited host so concurrent workers share one request budget."""
+    host = urllib.parse.urlsplit(url).netloc.split(":")[0]
+    interval = _min_interval_seconds(host)
+    if interval <= 0:
+        return
+    with _THROTTLE_LOCK:
+        now = time.monotonic()
+        slot = max(now, _THROTTLE_NEXT_SLOT.get(host, 0.0))
+        _THROTTLE_NEXT_SLOT[host] = slot + interval
+    delay = slot - now
+    if delay > 0:
+        time.sleep(delay)
+
+
+def _rate_limit_wait_seconds(exc: urllib.error.HTTPError, url: str, attempt: int) -> float:
+    """Seconds to pause after a rate-limit response: server-provided reset when present, else a short wait
+    for GitLab (first few hits) or the long default."""
+    headers = exc.headers
+    if headers:
+        raw = headers.get("Retry-After")
+        if raw:
+            try:
+                return min(max(1.0, float(raw)), GITHUB_RATE_LIMIT_WAIT_SECONDS)
+            except ValueError:
+                pass
+        for name in ("RateLimit-Reset", "X-RateLimit-Reset"):
+            raw = headers.get(name)
+            if raw:
+                try:
+                    wait = float(raw) - time.time() + 1.0
+                except ValueError:
+                    continue
+                if 0 < wait <= GITHUB_RATE_LIMIT_WAIT_SECONDS:
+                    return wait
+    host = urllib.parse.urlsplit(url).netloc.split(":")[0].lower()
+    if "gitlab" in host and attempt < _SHORT_WAIT_ATTEMPTS:
+        return float(_SHORT_RATE_LIMIT_WAIT_SECONDS)
+    return float(GITHUB_RATE_LIMIT_WAIT_SECONDS)
+
+
 def _wait_for_github_rate_limit_cooldown(context: str = "") -> None:
     """Block until any in-flight cross-thread rate-limit cooldown completes."""
     with _GITHUB_RATE_LIMIT_LOCK:
@@ -111,27 +173,29 @@ def _wait_for_github_rate_limit_cooldown(context: str = "") -> None:
     if delay <= 0:
         return
     log.warning(
-        "GitHub API rate limit cooldown active%s; waiting %.1f minutes",
+        "API rate limit cooldown active%s; waiting %.1f minutes",
         f" ({context})" if context else "",
         delay / 60,
     )
     time.sleep(delay)
 
 
-def _schedule_github_rate_limit_cooldown(context: str = "") -> None:
-    """Pause all workers for the configured rate-limit recovery window."""
+def _schedule_github_rate_limit_cooldown(
+    context: str = "", wait_seconds: float = GITHUB_RATE_LIMIT_WAIT_SECONDS
+) -> None:
+    """Pause all workers for the rate-limit recovery window."""
     global _GITHUB_RATE_LIMIT_RESUME_AT
     with _GITHUB_RATE_LIMIT_LOCK:
         _GITHUB_RATE_LIMIT_RESUME_AT = max(
             _GITHUB_RATE_LIMIT_RESUME_AT,
-            time.time() + GITHUB_RATE_LIMIT_WAIT_SECONDS,
+            time.time() + wait_seconds,
         )
     log.warning(
-        "GitHub API rate limit reached%s; waiting %s minutes before retry",
+        "API rate limit reached%s; waiting %.1f minutes before retry",
         f" ({context})" if context else "",
-        GITHUB_RATE_LIMIT_WAIT_SECONDS // 60,
+        wait_seconds / 60,
     )
-    time.sleep(GITHUB_RATE_LIMIT_WAIT_SECONDS)
+    time.sleep(wait_seconds)
 
 
 def _retry_after_seconds(exc: urllib.error.HTTPError, attempt: int) -> float:
@@ -154,6 +218,7 @@ def http_get_json(
     last_error: Exception | None = None
     for attempt in range(retries):
         _wait_for_github_rate_limit_cooldown(url)
+        _throttle(url)
         req = urllib.request.Request(url, headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=120) as resp:
@@ -174,7 +239,7 @@ def http_get_json(
             if is_rate_limit:
                 if attempt >= retries - 1:
                     raise last_error from exc
-                _schedule_github_rate_limit_cooldown(url)
+                _schedule_github_rate_limit_cooldown(url, _rate_limit_wait_seconds(exc, url, attempt))
                 continue
 
             # For other retryable errors (502, 503, 504), use exponential backoff
