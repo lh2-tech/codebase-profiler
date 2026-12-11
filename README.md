@@ -1,6 +1,6 @@
 # Codebase Profiler
 
-Privacy-safe repository evidence extractor with a local browser UI. Analyses GitHub/GitLab organisations, Bitbucket Cloud workspaces, folders of local git or Mercurial clones, or depot paths on a Perforce server, and produces a metadata-only archive (no source code in the output zip).
+Privacy-safe repository evidence extractor with a local browser UI. Analyses GitHub/GitLab organisations, Bitbucket Cloud workspaces, folders of local Mercurial clones, or depot paths on a Perforce server, and produces a metadata-only archive (no source code in the output zip).
 
 ## Quick start (no Docker)
 
@@ -9,7 +9,7 @@ Launchers set up everything on first run (virtualenv, requirements, `scc`, and a
 - macOS / Linux: `./run.sh` (macOS Finder: double-click `run.command`)
 - Windows: double-click `run.bat` (installs Git and Python with winget when missing)
 
-Then open [http://127.0.0.1:8766](http://127.0.0.1:8766). Credentials go in `tokens` (copy `tokens.example`) or are pasted in the UI. The launchers do **not** read `.env`; to change a local-clone folder set `DEFAULT_LOCAL_REPOS_DIR`, `DEFAULT_HG_REPOS_DIR`, `DEFAULT_P4_WORKSPACES_DIR` or `DEFAULT_SVN_WORKINGCOPIES_DIR` in the environment, e.g. `DEFAULT_HG_REPOS_DIR=/path ./run.sh`.
+Then open [http://127.0.0.1:8766](http://127.0.0.1:8766). Credentials go in `tokens` (copy `tokens.example`) or are pasted in the UI. The launchers do **not** read `.env`; to change a local-clone folder set `DEFAULT_HG_REPOS_DIR`, `DEFAULT_P4_WORKSPACES_DIR` or `DEFAULT_SVN_WORKINGCOPIES_DIR` in the environment, e.g. `DEFAULT_HG_REPOS_DIR=/path ./run.sh`.
 
 ## Quick start (Docker)
 
@@ -21,22 +21,21 @@ mkdir -p secrets && cp tokens.example secrets/tokens && chmod 600 secrets/tokens
 
 Do this **before** the first `docker compose up`. Docker mounts the whole `secrets/` folder rather than the single file: a single-file bind mount pins one inode, so a tokens file created or replaced after the container started leaves the container reading a dead reference and failing with `No such file or directory` even though the file is plainly there on your machine.
 
-2. Optional: copy the environment template if you want to change ports or the offline repos mount:
+2. Optional: copy the environment template if you want to change the port or the mounted folders:
 
 ```bash
 cp .env.example .env
 ```
 
-Edit `.env` to point `LOCAL_REPOS_DIR` at a folder on your computer that contains full local git clones. The other two folders are optional and only matter for those tabs:
+Edit `.env` to point the folders below at your own data. They are optional and only matter for those tabs:
 
 | `.env` variable | Default folder | Used by |
 |-----------------|----------------|---------|
-| `LOCAL_REPOS_DIR` | `./repos` | Local git clones (offline) |
 | `LOCAL_HG_REPOS_DIR` | `./hg-repos` | "Mercurial (local)" |
 | `LOCAL_P4_WORKSPACES_DIR` | `./p4-workspaces` | "Perforce (server)" -> "Use workspaces I already have" (skips the download) |
 | `LOCAL_SVN_WORKINGCOPIES_DIR` | `./svn-workingcopies` | "Subversion (URL)" -> "Use working copies I already have" (skips the export) |
 
-All four are mounted read-only into the container; nothing in them is ever changed. In the UI always use the container paths (`/data/repos`, `/data/hg-repos`, ...), never the host path.
+All three are mounted read-only into the container; nothing in them is ever changed. In the UI always use the container paths (`/data/hg-repos`, ...), never the host path.
 
 `.env` tips (especially on Windows): write the path unquoted, with forward slashes (`LOCAL_HG_REPOS_DIR=D:/work/hg`); the file must be named exactly `.env` and sit next to `docker-compose.yml`; after editing it run `docker compose up -d --force-recreate`; the drive must be shared in Docker Desktop. Check the result with `docker compose config | findstr hg-repos` (Windows) or `docker compose config | grep hg-repos`, and `docker compose exec codebase-profiler ls -a /data/hg-repos`.
 
@@ -140,7 +139,7 @@ Useful when a security team asks what the token is actually allowed to touch. Al
 - In the UI, choose the token key name (for example `github-data-token`) — no path entry needed
 - Repositories are cloned inside the container, analysed, then removed before the zip is written
 - See [Token setup](#token-setup) for the exact scopes each platform needs
-- Large orgs: prefer selecting a subset of repos, or use clone-then-offline (`clone_all_repos.py` + offline mode) if the platform run hits API rate limits
+- Large orgs: prefer selecting a subset of repos if the platform run hits API rate limits
 - CLI equivalent for direct-access repos:
 
 ```bash
@@ -210,16 +209,6 @@ python extract_org_raw_data.py --github-org MyOrg --tokens-file tokens \
 
 - **Clone attempts.** Each clone gets `--clone-timeout` seconds (default 300) and `--clone-retries` extra attempts (default 2, so 3 tries). If the last try ends in a timeout or network error, one final **extended** try runs with `--clone-extended-timeout` seconds (default 1200; `0` turns it off). If that fails too, the repo is recorded as failed and the run moves on. Not-found, permission and disk-full errors end at the first attempt.
 - **Retry at the end of the run.** After all repos were processed, every repo that failed on a `timeout`, `network` or `rate_limit` error is processed again (`--end-retry-passes`, default 1; `0` turns it off), and the run only finishes, writes `summary.csv` and the zip after that. `not_found`, `auth` and unclassified errors are not retried. A resumed run also retries such failures it carried over. `--resume --retry-failed` still exists for the CLI to retry them at the start instead.
-
-### Local git clones (offline)
-
-Local repositories live **outside** the Docker image. Put full clones in `./repos`, or set `LOCAL_REPOS_DIR` in `.env`:
-
-```env
-LOCAL_REPOS_DIR=/Users/me/customer-repos
-```
-
-The UI uses the mounted folder automatically — no path entry needed. Optionally list specific repositories with **Load repositories** / **Repositories to include**.
 
 ### Live logs
 
@@ -456,7 +445,7 @@ python extract_org_raw_data.py --ui
 | `run.sh`, `run.command`, `run.bat` | No-Docker launchers (macOS/Linux, macOS double-click, Windows) |
 | `vcs_extra.py` | Extra Mercurial/Perforce metrics (`vcs_extra_metrics.csv`): change size, binary share, activity, authorship, message quality |
 | `test_*.py` | Unit tests (`python -m unittest discover -p "test_*.py"`); the Mercurial and Perforce ones start a throw-away `hg` repo or local `p4d` and skip when the tool is missing |
-| `p4-workspaces/`, `hg-repos/`, `repos/` | Default mount points for your own workspaces and clones (contents are git-ignored) |
+| `p4-workspaces/`, `hg-repos/` | Default mount points for your own workspaces and clones (contents are git-ignored) |
 | `count_merged_prs.py` | GitHub/GitLab API helpers |
 | `summary_xlsx.py` | summary.xlsx writer (the `summary` sheet, highlighting) |
 | `github_app_auth.py` | GitHub App authentication |
