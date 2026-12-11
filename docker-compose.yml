@@ -5,7 +5,6 @@ services:
       - "${UI_PORT:-8766}:8766"
     environment:
       EXTRACT_UI_DOCKER: "1"
-      DEFAULT_LOCAL_REPOS_DIR: /data/repos
       DEFAULT_HG_REPOS_DIR: /data/hg-repos
       DEFAULT_P4_WORKSPACES_DIR: /data/p4-workspaces
       DEFAULT_SVN_WORKINGCOPIES_DIR: /data/svn-workingcopies
@@ -24,7 +23,6 @@ services:
       # container starts, stat() keeps succeeding while open() returns ENOENT.
       - ./secrets:/app/secrets:ro
       - ./outputs:/app/outputs
-      - ${LOCAL_REPOS_DIR:-./repos}:/data/repos:ro
       - ${LOCAL_HG_REPOS_DIR:-./hg-repos}:/data/hg-repos:ro
       - ${LOCAL_P4_WORKSPACES_DIR:-./p4-workspaces}:/data/p4-workspaces:ro
       - ${LOCAL_SVN_WORKINGCOPIES_DIR:-./svn-workingcopies}:/data/svn-workingcopies:ro
