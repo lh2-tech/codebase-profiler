@@ -111,6 +111,7 @@ _WS_SCC = Path(__file__).resolve().parent.parent / ".tools" / "bin" / "scc"
 
 
 @unittest.skipUnless(shutil.which("scc") or _WS_SCC.exists(), "scc not available")
+@unittest.skip("Offline git analysis (--offline / --local-repos-dir on git clones) was removed")
 class EndToEndArchiveTests(unittest.TestCase):
     """Run the real extractor on a repo seeded with markers; grep every output file."""
 

@@ -102,7 +102,6 @@ def log_ui_startup() -> None:
     ui_log(f"ui_log={UI_LOG_PATH.resolve()}")
     ui_log(f"docker_mode={is_docker_mode()}")
     ui_log(f"EXTRACT_UI_DOCKER={os.environ.get('EXTRACT_UI_DOCKER', '')!r}")
-    ui_log(f"LOCAL_REPOS_DIR env={os.environ.get('LOCAL_REPOS_DIR', '')!r}")
     ui_log("=== End UI startup ===")
 
 
@@ -728,14 +727,6 @@ def run_extraction(command: list[str], env_overrides: dict[str, str] | None = No
 
 def is_docker_mode() -> bool:
     return os.environ.get("EXTRACT_UI_DOCKER", "").strip().lower() in {"1", "true", "yes"}
-
-
-def default_local_repos_dir() -> str:
-    docker_mode = is_docker_mode()
-    return os.environ.get(
-        "DEFAULT_LOCAL_REPOS_DIR",
-        "/data/repos" if docker_mode else str((ROOT / "repos").resolve()),
-    )
 
 
 def default_hg_repos_dir() -> str:
@@ -1569,11 +1560,11 @@ function validateTokenFormat(platform){
   }
   // GitLab token validation
   else if (platform === 'gitlab') {
-    const isValid = /^glpat-[a-zA-Z0-9_-]{20,}$/.test(token);
+    const isValid = /^gl[a-z]{2,4}-[a-zA-Z0-9_.-]{20,}$/.test(token); // newer GitLab tokens contain dots (glpat-<id>.01.<id>)
     if (isValid) {
       if (feedbackEl) feedbackEl.innerHTML = '<span class="success-text">✓ Token format looks valid</span>';
     } else {
-      if (feedbackEl) feedbackEl.innerHTML = '<span class="warning-text">⚠ Token format invalid. GitLab tokens should start with glpat-</span>';
+      if (feedbackEl) feedbackEl.innerHTML = '<span class="warning-text">⚠ Token format invalid. GitLab tokens start with glpat- (or another gl..- prefix) and contain no spaces</span>';
     }
   }
 }
@@ -2075,8 +2066,15 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(HTTPStatus.OK, "application/json", json.dumps(result))
             return
         if path == "/discover/local":
-            vcs = "hg" if fields.get("vcs", [""])[0] == "hg" else "git"
-            local_dir = default_hg_repos_dir() if vcs == "hg" else default_local_repos_dir()
+            if fields.get("vcs", [""])[0] != "hg":
+                self.respond(
+                    HTTPStatus.BAD_REQUEST,
+                    "application/json",
+                    json.dumps({"error": "Local git (offline) analysis is no longer supported; only Mercurial clones can be discovered locally."}),
+                )
+                return
+            vcs = "hg"
+            local_dir = default_hg_repos_dir()
             if not local_dir or not Path(local_dir).is_dir():
                 self.respond(
                     HTTPStatus.BAD_REQUEST,
@@ -2086,9 +2084,6 @@ class Handler(BaseHTTPRequestHandler):
                             "error": (
                                 "Mounted Mercurial folder not found. Put full clones in "
                                 "./hg-repos (or the LOCAL_HG_REPOS_DIR path from .env)."
-                                if vcs == "hg"
-                                else "Mounted repos folder not found. Put full clones in "
-                                "./repos (or the LOCAL_REPOS_DIR path from .env)."
                             )
                         }
                     ),
@@ -2422,7 +2417,7 @@ class Handler(BaseHTTPRequestHandler):
                     "(or the LOCAL_HG_REPOS_DIR path from .env).",
                 )
                 return
-            command.extend(["--offline", "--hg"])
+            command.extend(["--hg"])
             if hg_dir:
                 command.extend(["--local-repos-dir", hg_dir])
             if not resume_run_dir:

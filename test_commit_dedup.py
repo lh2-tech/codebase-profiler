@@ -314,6 +314,7 @@ def read_duplicates(run_dir: Path) -> list[dict[str, str]]:
         return list(csv.DictReader(handle))
 
 
+@unittest.skip("Offline git analysis (--offline / --local-repos-dir on git clones) was removed")
 class RunTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
