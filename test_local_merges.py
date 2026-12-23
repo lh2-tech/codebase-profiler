@@ -42,6 +42,7 @@ class LocalMergesTests(unittest.TestCase):
         i = ex.SUMMARY_FIELDS.index("merged_prs")
         self.assertEqual(ex.SUMMARY_FIELDS[i + 1], "local_merges")
 
+    @unittest.skip("Offline git analysis (--offline / --local-repos-dir on git clones) was removed")
     def test_an_offline_run_reports_merges_as_local_merges_and_leaves_merged_prs_blank(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)

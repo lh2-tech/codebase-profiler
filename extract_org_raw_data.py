@@ -175,7 +175,7 @@ CLONE_CREDENTIAL_RE = re.compile(r"(https?://)(?:x-access-token|oauth2|x-token-a
 # Anything that can end up in a log line, a traceback or a support bundle goes through redact_secrets().
 URL_CREDENTIAL_RE = re.compile(r"(https?://)[^/\s:@'\"]+:[^@/\s'\"]+@", re.I)
 TOKEN_SHAPES_RE = re.compile(
-    r"\b(?:gh[pousr]_[A-Za-z0-9]{20,255}|github_pat_[A-Za-z0-9_]{20,255}|glpat-[A-Za-z0-9_\-]{20,}"
+    r"\b(?:gh[pousr]_[A-Za-z0-9]{20,255}|github_pat_[A-Za-z0-9_]{20,255}|gl[a-z]{2,4}-[A-Za-z0-9_.\-]{20,}"
     r"|ATBB[A-Za-z0-9_\-]{20,}|ATATT[A-Za-z0-9_\-=]{20,}|sk-ant-[A-Za-z0-9_\-]{20,})"
 )
 AUTH_HEADER_RE = re.compile(r"((?:Authorization|PRIVATE-TOKEN)\s*[:=]\s*(?:(?:Bearer|Basic|token)\s+)?)\S+", re.I)
@@ -4185,7 +4185,7 @@ def main() -> int:
     parser.add_argument(
         "--local-repos-dir",
         type=Path,
-        help="Directory containing fully cloned Git repositories",
+        help="Directory containing fully cloned Mercurial repositories; only valid with --hg (offline git analysis was removed)",
     )
     parser.add_argument(
         "--hg",
@@ -4297,11 +4297,8 @@ def main() -> int:
         help="Skip the commit-hash comparison between repos (duplicate_pct / duplicate_commits / duplicates_with "
         "in summary.csv, duplicates.csv, git/<repo>/commit_hashes.txt.gz). On by default when the run has 2+ repos",
     )
-    parser.add_argument(
-        "--offline",
-        action="store_true",
-        help="Analyze --local-repos-dir only; make no network/API requests",
-    )
+    # Offline git analysis was removed: `offline` is set internally for Mercurial, Perforce, SVN and Plastic runs only.
+    parser.set_defaults(offline=False)
     parser.add_argument(
         "--llm",
         action="store_true",
@@ -4395,6 +4392,8 @@ def main() -> int:
             raise SystemExit(f"--resume directory not found: {resume_dir}")
         resumed_targets = load_targets_from_repos_json(resume_dir / "repos.json")
         if resumed_targets and all(t.platform == "local" for t in resumed_targets):
+            if any(t.vcs == "git" for t in resumed_targets):
+                raise SystemExit("--resume: this run analysed local git clones, which is no longer supported")
             args.offline = True
             if all(t.vcs == "hg" for t in resumed_targets):
                 args.hg = True
@@ -4439,8 +4438,13 @@ def main() -> int:
                 "brew install mercurial, or pip install mercurial)."
             )
 
-    if args.offline and not args.local_repos_dir and not args.p4_port and not args.plastic_server and not args.svn_url and resumed_targets is None:
-        raise SystemExit("--offline requires --local-repos-dir")
+    if args.local_repos_dir and not args.hg:
+        raise SystemExit(
+            "--local-repos-dir is only supported with --hg: analysing local git clones (offline mode) was removed. "
+            "Use a GitHub, GitLab or Bitbucket target."
+        )
+    if args.hg and not args.local_repos_dir and resumed_targets is None:
+        raise SystemExit("--hg requires --local-repos-dir")
     if args.offline and (
         args.github_org
         or args.github_repo
