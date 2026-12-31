@@ -43,9 +43,10 @@ RUN set -eux; \
 WORKDIR /app
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt \
+    && command -v git-remote-codecommit   # CodeCommit clones run `git` with this remote helper; it must be on PATH
 
-COPY extract_org_raw_data.py repo_id.py hg_metrics.py p4_metrics.py plastic_metrics.py svn_metrics.py vcs_extra.py commit_dedup.py integrity.py code_metrics.py extract_ui.py summary_xlsx.py highlight.py pr_signals.py count_merged_prs.py github_app_auth.py clone_all_repos.py LH2-DataLabs.svg ./
+COPY extract_org_raw_data.py codecommit_api.py repo_id.py hg_metrics.py p4_metrics.py plastic_metrics.py svn_metrics.py vcs_extra.py commit_dedup.py integrity.py code_metrics.py extract_ui.py summary_xlsx.py highlight.py pr_signals.py count_merged_prs.py github_app_auth.py clone_all_repos.py LH2-DataLabs.svg ./
 COPY tokens.example .
 
 # Bake every tree-sitter grammar the profiler uses into the image. The language pack otherwise

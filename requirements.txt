@@ -8,3 +8,5 @@ PyJWT>=2.8
 fpdf>=1.7.0
 tree-sitter==0.26.0
 tree-sitter-language-pack==1.13.5
+boto3>=1.34
+git-remote-codecommit>=1.17

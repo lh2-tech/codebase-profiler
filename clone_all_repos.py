@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Clone all GitHub/GitLab/Bitbucket/Azure DevOps repos locally, then offline analysis can run without API calls."""
+"""Clone all GitHub/GitLab/Bitbucket/Azure DevOps/CodeCommit repos locally, then offline analysis can run without API calls."""
 
 from __future__ import annotations
 
 import argparse
+import codecommit_api
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -26,6 +28,7 @@ from extract_org_raw_data import (
     github_clone_url,
     gitlab_clone_url,
     list_bitbucket_repo_objects,
+    list_codecommit_repo_objects,
     list_github_orgs_for_token,
     list_github_repo_objects,
     list_gitlab_groups_for_token,
@@ -33,6 +36,7 @@ from extract_org_raw_data import (
     parse_tokens_file,
     redact_secrets,
     register_azure_devops_pat,
+    register_secrets,
     safe_name,
     validate_azure_devops_api_version,
 )
@@ -262,6 +266,49 @@ def clone_azure_devops_org(
     return stats
 
 
+def clone_codecommit_region(
+    creds: "codecommit_api.CodeCommitCreds",
+    dest_root: Path,
+    *,
+    skip_existing: bool = True,
+) -> dict[str, int]:
+    """Every repository of the credentials' account in one region. The clone URL carries no secret (the
+    git-remote-codecommit helper signs it from AWS_* in the clone subprocess env), so .git/config stays clean."""
+    region_dir = dest_root / "codecommit" / safe_name(creds.region)
+    region_dir.mkdir(parents=True, exist_ok=True)
+    stats = {"listed": 0, "cloned": 0, "skipped": 0, "failed": 0}
+    try:
+        repos = list_repos_with_retry(list_codecommit_repo_objects, creds)
+    except RuntimeError as exc:
+        if "No CodeCommit repositories found" in str(exc):
+            log(f"[codecommit] {creds.region}: 0 repos (skipping)")
+            return stats
+        raise
+    stats["listed"] = len(repos)
+    log(f"[codecommit] {creds.region}: {len(repos)} repos")
+    for meta in repos:
+        name = str(meta["name"])
+        dest = region_dir / safe_name(name)
+        if skip_existing and is_cloned(dest):
+            stats["skipped"] += 1
+            continue
+        try:
+            log(f"  cloning {name}")
+            clone_repo(
+                codecommit_api.clone_url(creds.region, name),
+                dest,
+                extra_env=codecommit_api.clone_env(creds),
+                drop_env=codecommit_api.CLONE_ENV_DROP if creds.explicit else (),
+                allow_protocol="codecommit",
+            )
+            stats["cloned"] += 1
+        except Exception as exc:
+            stats["failed"] += 1
+            log(f"  FAIL {name}: {exc}")
+        time.sleep(2)
+    return stats
+
+
 def top_level_gitlab_groups(groups: list[dict[str, str]]) -> list[str]:
     ids = [g["id"] for g in groups]
     top = []
@@ -304,6 +351,13 @@ def main() -> int:
         action="append",
         default=[],
         help="Azure DevOps organisation (repeatable; also read from targets file)",
+    )
+    parser.add_argument(
+        "--codecommit-region",
+        action="append",
+        default=[],
+        help="AWS region to clone every CodeCommit repository from (repeatable; also read from targets file). "
+        "Credentials: EXTRACT_AWS_* env, the tokens file (aws_access_key_id, ...) or the standard AWS chain",
     )
     parser.add_argument("--github-host", default="github.com")
     parser.add_argument("--gitlab-host", default="gitlab.com")
@@ -401,6 +455,20 @@ def main() -> int:
                 skip_existing=skip_existing,
                 api_version=args.azure_devops_api_version,
             )
+    codecommit_regions = list(args.codecommit_region)
+    if args.targets_file.exists():
+        codecommit_regions += [
+            r for r in (targets.get("codecommit_regions") or []) if r not in codecommit_regions
+        ]
+    for region in codecommit_regions:
+        try:
+            creds = codecommit_api.resolve_creds(region, tokens, os.environ)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
+        register_secrets(*creds.secrets)  # masked by value in any log line
+        summary[f"codecommit:{creds.region}"] = clone_codecommit_region(
+            creds, args.repos_root, skip_existing=skip_existing
+        )
 
     log(json.dumps({"summary": summary}, indent=2))
     failed = sum(v["failed"] for v in summary.values())
