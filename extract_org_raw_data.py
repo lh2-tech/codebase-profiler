@@ -348,7 +348,19 @@ SUMMARY_FIELDS = [
     *repo_id.FIELDS,
 ]
 
-TEST_DIR_HINTS = ("test", "tests", "spec", "specs", "__tests__")
+TEST_DIR_HINTS = ("test", "tests", "spec", "specs", "__tests__", "androidtest")
+# .NET-style test project folders: Foo.Tests, Foo.UnitTests, Foo.IntegrationTests, Foo.Specs.
+TEST_DIR_SUFFIXES = (".test", ".tests", ".unittests", ".integrationtests", ".specs")
+# Third-party code checked into the repo: its own test folders are not the client's tests.
+VENDORED_DIR_NAMES = frozenset({
+    "node_modules", "vendor", "bower_components", "pods", "third_party", "thirdparty", "third-party",
+})
+# CamelCase test classes (FooTest.java, FooTests.cs, FooSpec.scala, FooIT.java, TestFoo.java) are matched
+# case-sensitively on these extensions so that Contest.java or Latest.cs are not taken for tests.
+CAMEL_TEST_EXTENSIONS = frozenset({
+    ".java", ".kt", ".kts", ".scala", ".groovy", ".cs", ".vb", ".fs", ".swift", ".m", ".mm", ".php",
+})
+CAMEL_TEST_STEM_RE = re.compile(r"^(?:.+[a-z0-9_](?:Tests?|Spec|IT)|Tests?[A-Z_].*)$")
 SKIP_WALK_DIRS = {
     ".git",
     ".hg",
@@ -1796,7 +1808,7 @@ def run_scc(repo: Path) -> dict[str, Any]:
     if not shutil.which("scc"):
         raise RuntimeError("scc not found on PATH")
     proc = subprocess.run(
-        ["scc", "--format", "json", str(repo)],
+        ["scc", "--by-file", "--format", "json", str(repo)],
         capture_output=True,
         text=True,
         timeout=SCC_TIMEOUT_SECONDS,
@@ -1808,12 +1820,21 @@ def run_scc(repo: Path) -> dict[str, Any]:
         return {"loc": 0, "by_language": {}, "raw": data}
     by_lang: dict[str, int] = {}
     loc = 0
+    files: list[tuple[str, int]] = []
     for row in data:
         name = row.get("Name") or row.get("name") or "Unknown"
         code = int(row.get("Code") or row.get("code") or 0)
         by_lang[name] = by_lang.get(name, 0) + code
         loc += code
-    return {"loc": loc, "by_language": by_lang, "raw": data}
+        # Per-file rows feed test_source_loc_pct only; they are dropped so scc.json holds no file names.
+        for entry in row.pop("Files", None) or []:
+            location = entry.get("Location") or entry.get("Filename") or ""
+            try:
+                relative = Path(location).resolve().relative_to(repo.resolve()).as_posix()
+            except (OSError, ValueError):
+                relative = location.replace("\\", "/")
+            files.append((relative, int(entry.get("Code") or 0)))
+    return {"loc": loc, "by_language": by_lang, "raw": data, "files": files}
 
 
 def scc_languages_breakdown(scc: dict[str, Any]) -> tuple[str, str]:
@@ -1987,29 +2008,26 @@ def detect_tests(repo: Path) -> bool:
 
 
 def _path_is_test(relative: str) -> bool:
-    lowered = relative.lower().replace("\\", "/")
-    parts = lowered.split("/")
-    if any(part in TEST_DIR_HINTS for part in parts):
+    """True for a test file, judged from its path alone (folder names and file-name conventions)."""
+    original_parts = relative.replace("\\", "/").split("/")
+    parts = [part.lower() for part in original_parts]
+    folders = parts[:-1]
+    if any(part in VENDORED_DIR_NAMES for part in folders):
+        return False
+    if any(part in TEST_DIR_HINTS or part.endswith(TEST_DIR_SUFFIXES) for part in folders):
         return True
-    name = parts[-1] if parts else lowered
-    return (
-        name.startswith("test_")
-        or name.endswith("_test.py")
-        or name.endswith("_test.go")
-        or name.endswith("_test.rb")
-        or name.endswith(".spec.ts")
-        or name.endswith(".spec.tsx")
-        or name.endswith(".spec.js")
-        or name.endswith(".spec.jsx")
-        or name.endswith(".test.ts")
-        or name.endswith(".test.tsx")
-        or name.endswith(".test.js")
-        or name.endswith(".test.jsx")
-        or name.endswith("tests.cs")
-        or name.endswith("test.cs")
-        or name.endswith("test.java")
-    )
-
+    original_name = original_parts[-1] if original_parts else relative
+    name = original_name.lower()
+    stem, ext = os.path.splitext(name)
+    if name == "conftest.py" or stem.startswith("test_"):
+        return True
+    if stem.endswith(("_test", "_tests", "_spec")):
+        return True
+    if stem.endswith((".test", ".spec")):
+        return True
+    if ext in CAMEL_TEST_EXTENSIONS and CAMEL_TEST_STEM_RE.match(os.path.splitext(original_name)[0]):
+        return True
+    return False
 
 def count_total_files(repo: Path) -> int:
     """Count files excluding .git and common dependency/build module directories."""
@@ -2075,26 +2093,21 @@ def _count_file_lines(path: Path) -> int:
         return 0
 
 
-def test_source_loc_pct(repo: Path) -> float | str:
-    """Static test:source LOC ratio as a percentage (not executed coverage)."""
-    test_loc = 0
-    source_loc = 0
-    for root, dirs, files in os.walk(repo):
-        dirs[:] = [directory for directory in dirs if directory not in SKIP_WALK_DIRS]
-        for filename in files:
-            path = Path(root) / filename
-            if path.suffix.lower() not in CODE_LOC_EXTENSIONS:
-                continue
-            relative = path.relative_to(repo).as_posix()
-            lines = _count_file_lines(path)
-            if _path_is_test(relative):
-                test_loc += lines
-            else:
-                source_loc += lines
-    if source_loc <= 0:
-        return ""
-    return round(100.0 * test_loc / source_loc, 1)
+def test_source_loc_pct(files: list[tuple[str, int]]) -> float | str:
+    """Test share of code LOC as a percentage (0-100): test lines / (test + source lines).
 
+    `files` are (repo-relative path, scc code lines) pairs from run_scc, the same lines that make up
+    `loc`, so test LOC = loc * pct / 100 and source LOC = loc - test LOC. Static, not executed coverage.
+    """
+    test_loc = 0
+    total_loc = 0
+    for relative, code in files:
+        total_loc += code
+        if _path_is_test(relative):
+            test_loc += code
+    if total_loc <= 0:
+        return ""
+    return round(100.0 * test_loc / total_loc, 1)
 
 def _read_text_head(path: Path, limit: int = 12_000) -> str:
     try:
@@ -3491,6 +3504,7 @@ def process_repo(
             integrity.write_repo_integrity(clone_path, git_dir, row.get("measured_branch", ""), log)
 
         scc = run_scc(clone_path)
+        scc_files = scc.pop("files", [])
         write_json(git_dir / "scc.json", scc)
         row["loc"] = scc["loc"]
 
@@ -3555,7 +3569,7 @@ def process_repo(
         row["has_tests"] = detect_tests(clone_path)
         row["has_test_runner"] = detect_test_runner(clone_path)
         row["has_ci_cd"] = detect_ci_cd(clone_path)
-        row["test_source_loc_pct"] = test_source_loc_pct(clone_path)
+        row["test_source_loc_pct"] = test_source_loc_pct(scc_files)
         row["has_library_code"] = detect_library_code(clone_path)
         path_pcts = path_bucket_loc_pcts(clone_path)
         row["open_source_loc_pct"] = path_pcts["open_source_loc_pct"]
@@ -4891,7 +4905,8 @@ def main() -> int:
                 "Presence of test-runner config files or test SDK references."
             ),
             "test_source_loc_pct": (
-                "Static test:source line ratio percentage; not executed coverage."
+                "Test files' share of code LOC (scc code lines, same as loc), 0-100; "
+                "test LOC = loc x pct / 100. Static, not executed coverage."
             ),
             "has_library_code": (
                 "Library folders or publishable package/class-library manifests."
