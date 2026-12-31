@@ -21,6 +21,7 @@ from unittest import mock
 
 import count_merged_prs as cm
 import extract_org_raw_data as ex
+import extract_ui as ui
 import repo_id
 import summary_xlsx
 
@@ -392,6 +393,37 @@ class ProcessRepoTests(unittest.TestCase):
         for path in run_dir.rglob("*"):
             if path.is_file() and not path.name.endswith(".gz"):
                 self.assertNotIn(PAT, path.read_text(errors="ignore"), path.name)
+
+
+class UiTests(unittest.TestCase):
+    def test_pasted_pat_wins_and_is_never_in_form_settings(self):
+        fields = {"azure_devops_token": [f" {PAT} "], "azure_devops_org": [ORG], "hosted_platform": ["azure-devops"]}
+        self.assertEqual(ui.read_token_from_fields(fields, "azure-devops"), PAT)
+        settings = ui.extract_form_settings(fields)
+        self.assertEqual((settings["azure_devops_org"], settings["azure_devops_token_name"]), (ORG, "azure_devops_token"))
+        self.assertNotIn(PAT, json.dumps(settings))
+        self.assertNotIn("azure_devops_token", ui.safe_form_settings_for_logs({"azure_devops_token": PAT, "x": 1}))
+
+    def test_token_file_fallback_uses_the_key_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "tokens"
+            path.write_text(f"my_az_key={PAT}\n")
+            with mock.patch.object(ui, "default_tokens_file", return_value=str(path)):
+                self.assertEqual(ui.read_azure_devops_token({"azure_devops_token_name": ["my_az_key"]}), PAT)
+                with self.assertRaisesRegex(ValueError, "Missing"):
+                    ui.read_azure_devops_token({"azure_devops_token_name": ["nope"]})
+
+    def test_host_is_validated_before_it_can_receive_the_pat(self):
+        self.assertEqual(ui.normalize_azure_devops_host(""), "")
+        self.assertEqual(ui.normalize_azure_devops_host("tfs.corp.example.com"), "tfs.corp.example.com")
+        with self.assertRaises(ValueError):
+            ui.normalize_azure_devops_host("evil.example.com/x@y")
+
+    def test_repo_listing_for_the_picker(self):
+        listing = {"value": [repo("api", "Web"), repo("app", "Mobile")]}
+        with mock.patch.object(ex, "http_get_json", FakeHttp([("_apis", (listing, {}))])):
+            items = ex.list_azure_devops_repos_for_org(PAT, ORG)
+        self.assertEqual([i["id"] for i in items], ["contoso/Web/api", "contoso/Mobile/app"])
 
 
 if __name__ == "__main__":
