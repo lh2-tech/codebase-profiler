@@ -16,7 +16,8 @@
 #   Azure DevOps — personal access token (PAT), scope: Code (Read). Sent as
 #             HTTP Basic; git cloning uses it as the password automatically.
 #             Needs --azure-devops-org (or --azure-devops-repo org/project/repo);
-#             --azure-devops-host for Azure DevOps Server (on-prem).
+#             --azure-devops-host host[/collection] and --azure-devops-api-version
+#             (6.0 for Server 2020) for Azure DevOps Server (on-prem).
 #   OpenAI  — only needed for --llm mode
 
 github-data-token=ghp_your_github_token_here

@@ -44,10 +44,12 @@ import p4_metrics  # noqa: E402
 import plastic_metrics  # noqa: E402
 import svn_metrics  # noqa: E402
 import highlight  # noqa: E402
-from count_merged_prs import validate_host  # noqa: E402
+from count_merged_prs import validate_azure_devops_host  # noqa: E402
 from extract_org_raw_data import (  # noqa: E402
     discover_local_repositories,
     list_azure_devops_repos_for_org,
+    register_azure_devops_pat,
+    validate_azure_devops_api_version,
     list_bitbucket_repos_for_workspace,
     list_github_accessible_repos,
     list_github_orgs_for_token,
@@ -286,6 +288,7 @@ def read_azure_devops_token(fields: dict[str, list[str]]) -> str:
     """The pasted PAT wins; otherwise read it from the tokens file under the given key."""
     pasted = fields.get("azure_devops_token", [""])[0].strip()
     if pasted:
+        register_azure_devops_pat(pasted)
         return pasted
     tokens_file = Path(default_tokens_file())
     if not tokens_file.is_file():
@@ -297,13 +300,21 @@ def read_azure_devops_token(fields: dict[str, list[str]]) -> str:
     token_name = fields.get("azure_devops_token_name", ["azure_devops_token"])[0].strip() or "azure_devops_token"
     if token_name not in tokens:
         raise ValueError(f"Missing {token_name!r} in tokens file")
+    register_azure_devops_pat(tokens[token_name])
     return tokens[token_name]
 
 
 def normalize_azure_devops_host(raw: str) -> str:
-    """Bare host (or http(s):// URL for on-prem Azure DevOps Server); empty means dev.azure.com."""
+    """Bare host, optionally with a scheme and a collection path (on-prem Azure DevOps Server); empty means
+    dev.azure.com. Same rules as the extractor's --azure-devops-host."""
     value = (raw or "").strip()
-    return validate_host(value, name="Azure DevOps host", allow_scheme=True) if value else ""
+    return validate_azure_devops_host(value, name="Azure DevOps host") if value else ""
+
+
+def normalize_azure_devops_api_version(raw: str) -> str:
+    """Empty means the extractor's default."""
+    value = (raw or "").strip()
+    return validate_azure_devops_api_version(value, name="Azure DevOps api-version") if value else ""
 
 
 def extract_form_settings(fields: dict[str, list[str]]) -> dict[str, Any]:
@@ -336,6 +347,7 @@ def extract_form_settings(fields: dict[str, list[str]]) -> dict[str, Any]:
         "azure_devops_org": fields.get("azure_devops_org", [""])[0].strip(),
         "azure_devops_project": fields.get("azure_devops_project", [""])[0].strip(),
         "azure_devops_host": fields.get("azure_devops_host", [""])[0].strip(),
+        "azure_devops_api_version": fields.get("azure_devops_api_version", [""])[0].strip(),
         "azure_devops_token_name": fields.get("azure_devops_token_name", ["azure_devops_token"])[0].strip()
         or "azure_devops_token",
         "workers": fields.get("workers", ["4"])[0].strip() or "4",
@@ -1023,7 +1035,7 @@ __DOCKER_NOTICE__
     <div id="github-fields"><label class="field">GitHub token <span class="small">(PRIMARY METHOD)</span></label><input name="github_token" type="password" autocomplete="off" spellcheck="false" placeholder="Paste token here (ghp_… / github_pat_…)"><div id="github-token-feedback" class="token-feedback"></div><label class="field">GitHub token key <span class="small">(FALLBACK: only used when the token box above is empty)</span></label><input name="github_token_name" value="data-lh2-github-token" placeholder="Key in the token file"><label class="field">Organisation</label><div class="inline-actions"><button type="button" id="load-github-orgs" class="secondary">Load organisations</button><button type="button" id="load-github-accessible" class="secondary">Load accessible repositories</button></div><select name="github_org" id="github-org-select"><option value="">Choose an organisation (optional if using accessible repos or manual list)</option></select><p class="notice">Organisation listing only shows orgs you belong to. Use <strong>Load accessible repositories</strong> for direct collaborator access, or paste <code>owner/repo</code> names below.</p><label class="choice" style="margin-top:12px;display:flex;align-items:center"><input id="github-accessible" type="checkbox" name="github_accessible"><strong>Analyse every accessible repository</strong><span class="small">Runs against all repos this token can access (owner, collaborator, and org member).</span></label></div>
     <div id="gitlab-fields" class="hidden"><label class="field">GitLab token <span class="small">(PRIMARY METHOD)</span></label><input name="gitlab_token" type="password" autocomplete="off" spellcheck="false" placeholder="Paste token here (glpat-…)"><div id="gitlab-token-feedback" class="token-feedback"></div><label class="field">GitLab token key <span class="small">(FALLBACK: only used when the token box above is empty)</span></label><input name="gitlab_token_name" value="gitlab_token" placeholder="Key in the token file"><label class="field">GitLab host / base URL</label><input name="gitlab_host" id="gitlab-host" value="" placeholder="https://gitlab.com"><p class="notice">Optional. Use a full URL for self-hosted GitLab (for example <code>https://gitlab.example.com</code>). Leave blank for gitlab.com.</p><label class="field">Group</label><div class="inline-actions"><button type="button" id="load-gitlab-groups" class="secondary">Load groups</button><button type="button" id="load-gitlab-accessible" class="secondary">Load all projects</button></div><select name="gitlab_group" id="gitlab-group-select"><option value="">Choose a group (optional if using all projects or manual list)</option></select><p class="notice">Group listing shows groups you belong to. Use <strong>Load all projects</strong> for every project this token can access via membership, or paste <code>group/project</code> paths below.</p><label class="choice" style="margin-top:12px;display:flex;align-items:center"><input id="gitlab-accessible" type="checkbox" name="gitlab_accessible"><strong>Analyse every accessible project</strong><span class="small">Runs against all GitLab projects this token can access (membership).</span></label></div>
     <div id="bitbucket-fields" class="hidden"><label class="field">Bitbucket token <span class="small">(PRIMARY METHOD)</span></label><input name="bitbucket_token" type="password" autocomplete="off" spellcheck="false" placeholder="Paste token here (ATATT… API token, or a workspace / repository access token)"><label class="field">Atlassian email <span class="small">(needed for API tokens; leave blank for workspace / repository access tokens)</span></label><input name="bitbucket_email" type="text" autocomplete="off" spellcheck="false" placeholder="you@example.com"><label class="field">Bitbucket token key <span class="small">(FALLBACK: only used when the token box above is empty)</span></label><input name="bitbucket_token_name" value="bitbucket_token" placeholder="Key in the token file"><label class="field">Bitbucket email key <span class="small">(FALLBACK: clear it to send the file token as a Bearer)</span></label><input name="bitbucket_email_name" value="bitbucket_email" placeholder="Key in the token file"><label class="field">Workspace<span class="req">*</span></label><input name="bitbucket_workspace" id="bitbucket-workspace" value="" placeholder="workspace-slug" autocomplete="off"><div class="inline-actions"><button type="button" id="load-bitbucket-repos" class="secondary">Load repositories</button></div><p class="notice">Bitbucket Cloud cannot list every workspace a token can reach, so enter the workspace slug (the part after <code>bitbucket.org/</code>), then load its repositories to pick a subset or paste <code>workspace/repo</code> paths below. Needs scopes <code>read:repository:bitbucket</code> and <code>read:pullrequest:bitbucket</code>. Git cloning uses <code>x-token-auth</code> automatically.</p></div>
-    <div id="azure-devops-fields" class="hidden"><label class="field">Azure DevOps token <span class="small">(PRIMARY METHOD)</span></label><input name="azure_devops_token" type="password" autocomplete="off" spellcheck="false" placeholder="Paste a personal access token (PAT) here"><label class="field">Azure DevOps token key <span class="small">(FALLBACK: only used when the token box above is empty)</span></label><input name="azure_devops_token_name" value="azure_devops_token" placeholder="Key in the token file"><label class="field">Azure DevOps host</label><input name="azure_devops_host" id="azure-devops-host" value="" placeholder="dev.azure.com"><p class="notice">Optional. Leave blank for Azure DevOps Services (<code>dev.azure.com</code>); enter the host for Azure DevOps Server (on-prem).</p><label class="field">Organisation<span class="req">*</span></label><input name="azure_devops_org" id="azure-devops-org" value="" placeholder="organisation" autocomplete="off"><label class="field">Project <span class="small">(optional: blank means every project)</span></label><input name="azure_devops_project" id="azure-devops-project" value="" placeholder="project" autocomplete="off"><div class="inline-actions"><button type="button" id="load-azure-devops-repos" class="secondary">Load repositories</button></div><p class="notice">Enter the organisation (the part after <code>dev.azure.com/</code>), then load its repositories to pick a subset or paste <code>org/project/repo</code> paths below. The PAT needs the <code>Code (Read)</code> scope. Git cloning uses the PAT automatically.</p></div>
+    <div id="azure-devops-fields" class="hidden"><label class="field">Azure DevOps token <span class="small">(PRIMARY METHOD)</span></label><input name="azure_devops_token" type="password" autocomplete="off" spellcheck="false" placeholder="Paste a personal access token (PAT) here"><label class="field">Azure DevOps token key <span class="small">(FALLBACK: only used when the token box above is empty)</span></label><input name="azure_devops_token_name" value="azure_devops_token" placeholder="Key in the token file"><label class="field">Azure DevOps host</label><input name="azure_devops_host" id="azure-devops-host" value="" placeholder="dev.azure.com"><p class="notice">Optional. Leave blank for Azure DevOps Services (<code>dev.azure.com</code>); enter the host for Azure DevOps Server (on-prem), with its collection path if it has one (for example <code>server.corp/tfs/DefaultCollection</code>; the organisation below is then only a label, use the collection name).</p><label class="field">API version <span class="small">(optional)</span></label><input name="azure_devops_api_version" id="azure-devops-api-version" value="" placeholder="7.1"><p class="notice">Default 7.1 needs Azure DevOps Services or Azure DevOps Server 2022.1 or newer. Older servers need <code>6.0</code> (Server 2020) or <code>5.0</code> (Server 2019).</p><label class="field">Organisation<span class="req">*</span></label><input name="azure_devops_org" id="azure-devops-org" value="" placeholder="organisation" autocomplete="off"><label class="field">Project <span class="small">(optional: blank means every project)</span></label><input name="azure_devops_project" id="azure-devops-project" value="" placeholder="project" autocomplete="off"><div class="inline-actions"><button type="button" id="load-azure-devops-repos" class="secondary">Load repositories</button></div><p class="notice">Enter the organisation (the part after <code>dev.azure.com/</code>), then load its repositories to pick a subset or paste <code>org/project/repo</code> paths below. The PAT needs the <code>Code (Read)</code> scope. Git cloning uses the PAT automatically.</p></div>
   </div>
   <div id="manual-repos-wrap" class="hidden">
     <label class="field" id="manual-repos-label">Manual repository list</label>
@@ -1333,6 +1345,7 @@ async function loadHostedRepos(){
     azure_devops_token:document.querySelector('[name=azure_devops_token]')?.value||'',
     azure_devops_token_name:document.querySelector('[name=azure_devops_token_name]').value,
     azure_devops_host:document.querySelector('[name=azure_devops_host]')?.value||'',
+    azure_devops_api_version:document.querySelector('[name=azure_devops_api_version]')?.value||'',
     azure_devops_project:document.querySelector('[name=azure_devops_project]')?.value||'',
   };
   if (platform==='github') {
@@ -1511,6 +1524,7 @@ function readFormSettings(){
     azure_devops_org:data.get('azure_devops_org')||'',
     azure_devops_project:data.get('azure_devops_project')||'',
     azure_devops_host:data.get('azure_devops_host')||'',
+    azure_devops_api_version:data.get('azure_devops_api_version')||'',
     azure_devops_token_name:data.get('azure_devops_token_name')||'azure_devops_token',
     workers:data.get('workers')||'4',
     resume_run_dir:data.get('resume_run_dir')||'',
@@ -1547,6 +1561,7 @@ function restoreFormSettings(settings){
   setValue('azure_devops_org', settings.azure_devops_org||'');
   setValue('azure_devops_project', settings.azure_devops_project||'');
   setValue('azure_devops_host', settings.azure_devops_host||'');
+  setValue('azure_devops_api_version', settings.azure_devops_api_version||'');
   setValue('azure_devops_token_name', settings.azure_devops_token_name||'azure_devops_token');
   setValue('workers', settings.workers||'4');
   setValue('manual_repos', settings.manual_repos||'');
@@ -2377,12 +2392,16 @@ class Handler(BaseHTTPRequestHandler):
                             json.dumps({"error": "Enter an Azure DevOps organisation."}),
                         )
                         return
+                    az_api = normalize_azure_devops_api_version(
+                        fields.get("azure_devops_api_version", [""])[0]
+                    )
                     items = list_azure_devops_repos_for_org(
                         token,
                         az_org,
                         normalize_azure_devops_host(fields.get("azure_devops_host", [""])[0])
                         or "dev.azure.com",
                         fields.get("azure_devops_project", [""])[0].strip(),
+                        **({"api_version": az_api} if az_api else {}),
                     )
                 else:
                     self.respond(
@@ -2737,10 +2756,13 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 try:
                     az_host = normalize_azure_devops_host(fields.get("azure_devops_host", [""])[0])
+                    az_api = normalize_azure_devops_api_version(fields.get("azure_devops_api_version", [""])[0])
                 except ValueError as exc:
                     self.respond(HTTPStatus.BAD_REQUEST, "text/plain", str(exc))
                     return
                 if pasted_token:
+                    # By value, before anything is logged: a bare PAT has no shape redact_secrets() recognises.
+                    register_azure_devops_pat(pasted_token)
                     env_overrides["EXTRACT_AZURE_DEVOPS_TOKEN"] = pasted_token
                 if not resume_run_dir:
                     if selected_repos:
@@ -2761,6 +2783,8 @@ class Handler(BaseHTTPRequestHandler):
                 command.extend(["--azure-devops-token-name", token_name])
                 if az_host:
                     command.extend(["--azure-devops-host", az_host])
+                if az_api:
+                    command.extend(["--azure-devops-api-version", az_api])
             else:
                 self.respond(HTTPStatus.BAD_REQUEST, "text/plain", "Unknown hosted platform.")
                 return
