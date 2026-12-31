@@ -155,6 +155,43 @@
    "host": null,
    "path": null,
    "source_key": null
+  },
+  {
+   "name": "azure devops org/project/repo (full_name form)",
+   "input": {
+    "remote": "https://dev.azure.com/Org/Proj/Repo"
+   },
+   "host": "dev.azure.com",
+   "path": "org/proj/repo",
+   "source_key": "s1-6174f92015935099e6c099638a92b5e7"
+  },
+  {
+   "name": "azure devops bare path + host",
+   "input": {
+    "remote": "Org/Proj/Repo",
+    "host": "dev.azure.com"
+   },
+   "host": "dev.azure.com",
+   "path": "org/proj/repo",
+   "source_key": "s1-6174f92015935099e6c099638a92b5e7"
+  },
+  {
+   "name": "azure devops server on-prem host",
+   "input": {
+    "remote": "https://tfs.corp.example.com/Org/Proj/Repo"
+   },
+   "host": "tfs.corp.example.com",
+   "path": "org/proj/repo",
+   "source_key": "s1-ab7a6ef45ecec7772e155a04a1dc3b45"
+  },
+  {
+   "name": "azure devops space in project name",
+   "input": {
+    "remote": "https://dev.azure.com/Org/My Proj/Repo"
+   },
+   "host": "dev.azure.com",
+   "path": "org/my proj/repo",
+   "source_key": "s1-7c65596f777997b47918e91f85a3114b"
   }
  ],
  "uid": [
