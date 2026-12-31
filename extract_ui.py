@@ -39,6 +39,7 @@ UI_LOG_LOCK = threading.Lock()
 # half-written (U2).
 ZIP_LOCK = threading.Lock()
 
+import codecommit_api  # noqa: E402
 import summary_xlsx  # noqa: E402
 import p4_metrics  # noqa: E402
 import plastic_metrics  # noqa: E402
@@ -51,6 +52,7 @@ from extract_org_raw_data import (  # noqa: E402
     register_azure_devops_pat,
     validate_azure_devops_api_version,
     list_bitbucket_repos_for_workspace,
+    list_codecommit_repos_for_region,
     list_github_accessible_repos,
     list_github_orgs_for_token,
     list_github_repos_for_org,
@@ -58,6 +60,7 @@ from extract_org_raw_data import (  # noqa: E402
     list_gitlab_groups_for_token,
     list_gitlab_projects_for_group,
     parse_tokens_file,
+    register_secrets,
     redact_secrets,
     zip_run_dir,
 )
@@ -138,6 +141,9 @@ def safe_form_settings_for_logs(settings: dict[str, Any] | None) -> dict[str, An
         "bitbucket_token",
         "bitbucket_email",
         "azure_devops_token",
+        "aws_access_key_id",
+        "aws_secret_access_key",
+        "aws_session_token",
     }
     return {
         key: value
@@ -317,6 +323,30 @@ def normalize_azure_devops_api_version(raw: str) -> str:
     return validate_azure_devops_api_version(value, name="Azure DevOps api-version") if value else ""
 
 
+def read_codecommit_creds(fields: dict[str, list[str]]) -> codecommit_api.CodeCommitCreds:
+    """AWS credentials for CodeCommit: keys pasted into the UI win, then the mounted tokens file, then the standard AWS
+    chain. Region is required. Nothing here is logged or persisted."""
+    pasted = {
+        "EXTRACT_AWS_ACCESS_KEY_ID": fields.get("aws_access_key_id", [""])[0].strip(),
+        "EXTRACT_AWS_SECRET_ACCESS_KEY": fields.get("aws_secret_access_key", [""])[0].strip(),
+        "EXTRACT_AWS_SESSION_TOKEN": fields.get("aws_session_token", [""])[0].strip(),
+        "EXTRACT_AWS_REGION": fields.get("aws_region", [""])[0].strip(),
+    }
+    tokens_file = Path(default_tokens_file())
+    tokens = parse_tokens_file(tokens_file) if tokens_file.is_file() else {}
+    # A pasted key pair replaces the file's pair as a whole, never half of each.
+    if pasted["EXTRACT_AWS_ACCESS_KEY_ID"] or pasted["EXTRACT_AWS_SECRET_ACCESS_KEY"]:
+        tokens = {k: v for k, v in tokens.items() if k not in (
+            codecommit_api.DEFAULT_ACCESS_KEY_ID_NAME,
+            codecommit_api.DEFAULT_SECRET_ACCESS_KEY_NAME,
+            codecommit_api.DEFAULT_SESSION_TOKEN_NAME,
+        )}
+    environ = {**os.environ, **{k: v for k, v in pasted.items() if v}}
+    creds = codecommit_api.resolve_creds("", tokens, environ)
+    register_secrets(*creds.secrets)
+    return creds
+
+
 def extract_form_settings(fields: dict[str, list[str]]) -> dict[str, Any]:
     llm_enabled = fields.get("llm_enabled", [""])[0] == "on"
     selected = extract_selected_repos(fields)
@@ -350,6 +380,7 @@ def extract_form_settings(fields: dict[str, list[str]]) -> dict[str, Any]:
         "azure_devops_api_version": fields.get("azure_devops_api_version", [""])[0].strip(),
         "azure_devops_token_name": fields.get("azure_devops_token_name", ["azure_devops_token"])[0].strip()
         or "azure_devops_token",
+        "aws_region": fields.get("aws_region", [""])[0].strip(),
         "workers": fields.get("workers", ["4"])[0].strip() or "4",
         "resume_run_dir": fields.get("resume_run_dir", [""])[0].strip(),
         "llm_enabled": llm_enabled,
@@ -991,7 +1022,7 @@ __DOCKER_NOTICE__
   <label class="choice"><input type="radio" name="mode" value="p4"> <strong>Perforce (server)</strong><span class="small">Depot paths on a Perforce (Helix Core) server. Read-only; needs <code>p4</code>.</span></label>
   <label class="choice"><input type="radio" name="mode" value="plastic"> <strong>Plastic SCM (server)</strong><span class="small">Repositories on a Plastic SCM / Unity Version Control server. Read-only; needs <code>cm</code> on this computer (not in the Docker image).</span></label>
   <label class="choice"><input type="radio" name="mode" value="svn"> <strong>Subversion (URL)</strong><span class="small">Repository URLs (http, https, svn, svn+ssh, file). Read-only; needs <code>svn</code> on the machine running this UI.</span></label>
-  <label class="choice"><input type="radio" name="mode" value="hosted" checked> <strong>Hosted platform</strong><span class="small">Connect to a GitHub organisation, GitLab group, Bitbucket workspace or Azure DevOps organisation with a token file.</span></label>
+  <label class="choice"><input type="radio" name="mode" value="hosted" checked> <strong>Hosted platform</strong><span class="small">Connect to a GitHub organisation, GitLab group, Bitbucket workspace, Azure DevOps organisation or AWS CodeCommit region with a token file.</span></label>
 </div></div>
 <div class="card">
   <div id="hg-fields" class="hidden">
@@ -1030,12 +1061,13 @@ __DOCKER_NOTICE__
     <p class="notice"><strong>Perforce:</strong> each depot path becomes one repository row. Load the depots to pick top-level folders, or paste paths such as <code>//depot/project</code> below. History is the submitted changelists touching the path; integration changelists count as merges. The password or ticket is never written to disk, logs or the output archive.</p>
   </div>
   <div id="hosted-fields" class="hidden">
-    <label class="field">Platform</label><select id="hosted-platform" name="hosted_platform"><option value="github">GitHub</option><option value="gitlab">GitLab</option><option value="bitbucket">Bitbucket</option><option value="azure-devops">Azure DevOps</option></select>
+    <label class="field">Platform</label><select id="hosted-platform" name="hosted_platform"><option value="github">GitHub</option><option value="gitlab">GitLab</option><option value="bitbucket">Bitbucket</option><option value="azure-devops">Azure DevOps</option><option value="codecommit">AWS CodeCommit</option></select>
     <p class="notice">Paste a token below to use it for this run only — it is held in memory and never written to disk, logs, or the output archive. Leave the token box blank to read the credential from the mounted <code>tokens</code> file instead.</p>
     <div id="github-fields"><label class="field">GitHub token <span class="small">(PRIMARY METHOD)</span></label><input name="github_token" type="password" autocomplete="off" spellcheck="false" placeholder="Paste token here (ghp_… / github_pat_…)"><div id="github-token-feedback" class="token-feedback"></div><label class="field">GitHub token key <span class="small">(FALLBACK: only used when the token box above is empty)</span></label><input name="github_token_name" value="data-lh2-github-token" placeholder="Key in the token file"><label class="field">Organisation</label><div class="inline-actions"><button type="button" id="load-github-orgs" class="secondary">Load organisations</button><button type="button" id="load-github-accessible" class="secondary">Load accessible repositories</button></div><select name="github_org" id="github-org-select"><option value="">Choose an organisation (optional if using accessible repos or manual list)</option></select><p class="notice">Organisation listing only shows orgs you belong to. Use <strong>Load accessible repositories</strong> for direct collaborator access, or paste <code>owner/repo</code> names below.</p><label class="choice" style="margin-top:12px;display:flex;align-items:center"><input id="github-accessible" type="checkbox" name="github_accessible"><strong>Analyse every accessible repository</strong><span class="small">Runs against all repos this token can access (owner, collaborator, and org member).</span></label></div>
     <div id="gitlab-fields" class="hidden"><label class="field">GitLab token <span class="small">(PRIMARY METHOD)</span></label><input name="gitlab_token" type="password" autocomplete="off" spellcheck="false" placeholder="Paste token here (glpat-…)"><div id="gitlab-token-feedback" class="token-feedback"></div><label class="field">GitLab token key <span class="small">(FALLBACK: only used when the token box above is empty)</span></label><input name="gitlab_token_name" value="gitlab_token" placeholder="Key in the token file"><label class="field">GitLab host / base URL</label><input name="gitlab_host" id="gitlab-host" value="" placeholder="https://gitlab.com"><p class="notice">Optional. Use a full URL for self-hosted GitLab (for example <code>https://gitlab.example.com</code>). Leave blank for gitlab.com.</p><label class="field">Group</label><div class="inline-actions"><button type="button" id="load-gitlab-groups" class="secondary">Load groups</button><button type="button" id="load-gitlab-accessible" class="secondary">Load all projects</button></div><select name="gitlab_group" id="gitlab-group-select"><option value="">Choose a group (optional if using all projects or manual list)</option></select><p class="notice">Group listing shows groups you belong to. Use <strong>Load all projects</strong> for every project this token can access via membership, or paste <code>group/project</code> paths below.</p><label class="choice" style="margin-top:12px;display:flex;align-items:center"><input id="gitlab-accessible" type="checkbox" name="gitlab_accessible"><strong>Analyse every accessible project</strong><span class="small">Runs against all GitLab projects this token can access (membership).</span></label></div>
     <div id="bitbucket-fields" class="hidden"><label class="field">Bitbucket token <span class="small">(PRIMARY METHOD)</span></label><input name="bitbucket_token" type="password" autocomplete="off" spellcheck="false" placeholder="Paste token here (ATATT… API token, or a workspace / repository access token)"><label class="field">Atlassian email <span class="small">(needed for API tokens; leave blank for workspace / repository access tokens)</span></label><input name="bitbucket_email" type="text" autocomplete="off" spellcheck="false" placeholder="you@example.com"><label class="field">Bitbucket token key <span class="small">(FALLBACK: only used when the token box above is empty)</span></label><input name="bitbucket_token_name" value="bitbucket_token" placeholder="Key in the token file"><label class="field">Bitbucket email key <span class="small">(FALLBACK: clear it to send the file token as a Bearer)</span></label><input name="bitbucket_email_name" value="bitbucket_email" placeholder="Key in the token file"><label class="field">Workspace<span class="req">*</span></label><input name="bitbucket_workspace" id="bitbucket-workspace" value="" placeholder="workspace-slug" autocomplete="off"><div class="inline-actions"><button type="button" id="load-bitbucket-repos" class="secondary">Load repositories</button></div><p class="notice">Bitbucket Cloud cannot list every workspace a token can reach, so enter the workspace slug (the part after <code>bitbucket.org/</code>), then load its repositories to pick a subset or paste <code>workspace/repo</code> paths below. Needs scopes <code>read:repository:bitbucket</code> and <code>read:pullrequest:bitbucket</code>. Git cloning uses <code>x-token-auth</code> automatically.</p></div>
     <div id="azure-devops-fields" class="hidden"><label class="field">Azure DevOps token <span class="small">(PRIMARY METHOD)</span></label><input name="azure_devops_token" type="password" autocomplete="off" spellcheck="false" placeholder="Paste a personal access token (PAT) here"><label class="field">Azure DevOps token key <span class="small">(FALLBACK: only used when the token box above is empty)</span></label><input name="azure_devops_token_name" value="azure_devops_token" placeholder="Key in the token file"><label class="field">Azure DevOps host</label><input name="azure_devops_host" id="azure-devops-host" value="" placeholder="dev.azure.com"><p class="notice">Optional. Leave blank for Azure DevOps Services (<code>dev.azure.com</code>); enter the host for Azure DevOps Server (on-prem), with its collection path if it has one (for example <code>server.corp/tfs/DefaultCollection</code>; the organisation below is then only a label, use the collection name).</p><label class="field">API version <span class="small">(optional)</span></label><input name="azure_devops_api_version" id="azure-devops-api-version" value="" placeholder="7.1"><p class="notice">Default 7.1 needs Azure DevOps Services or Azure DevOps Server 2022.1 or newer. Older servers need <code>6.0</code> (Server 2020) or <code>5.0</code> (Server 2019).</p><label class="field">Organisation<span class="req">*</span></label><input name="azure_devops_org" id="azure-devops-org" value="" placeholder="organisation" autocomplete="off"><label class="field">Project <span class="small">(optional: blank means every project)</span></label><input name="azure_devops_project" id="azure-devops-project" value="" placeholder="project" autocomplete="off"><div class="inline-actions"><button type="button" id="load-azure-devops-repos" class="secondary">Load repositories</button></div><p class="notice">Enter the organisation (the part after <code>dev.azure.com/</code>), then load its repositories to pick a subset or paste <code>org/project/repo</code> paths below. The PAT needs the <code>Code (Read)</code> scope. Git cloning uses the PAT automatically.</p></div>
+    <div id="codecommit-fields" class="hidden"><label class="field">AWS access key id <span class="small">(PRIMARY METHOD; leave blank to use the tokens file or the AWS credential chain)</span></label><input name="aws_access_key_id" type="password" autocomplete="off" spellcheck="false" placeholder="AKIA… / ASIA…"><label class="field">AWS secret access key</label><input name="aws_secret_access_key" type="password" autocomplete="off" spellcheck="false" placeholder="Paste secret access key"><label class="field">AWS session token <span class="small">(only for temporary credentials)</span></label><input name="aws_session_token" type="password" autocomplete="off" spellcheck="false" placeholder="Optional"><label class="field">AWS region<span class="req">*</span></label><input name="aws_region" id="codecommit-region" value="" placeholder="us-east-1" autocomplete="off"><div class="inline-actions"><button type="button" id="load-codecommit-repos" class="secondary">Load repositories</button></div><p class="notice">Lists every repository in the key's account and the region above; leave all unchecked to profile them all, or select a subset or paste repository names below. Use a read-only IAM user (policy in README, <code>Token setup</code>). Clones use the <code>git-remote-codecommit</code> helper, so no key ever appears in a URL. The tokens file keys are <code>aws_access_key_id</code>, <code>aws_secret_access_key</code>, <code>aws_session_token</code>, <code>aws_region</code>.</p></div>
   </div>
   <div id="manual-repos-wrap" class="hidden">
     <label class="field" id="manual-repos-label">Manual repository list</label>
@@ -1107,6 +1139,11 @@ function updateRepoPickerCopy(){
     help.textContent='Leave all unchecked to include every repository in the workspace, or select the ones you want.';
     if (manualLabel) manualLabel.textContent='Manual repository list';
     if (manualHelp) manualHelp.textContent='One workspace/repo per line. Use this when a repository is missing from the workspace listing.';
+  } else if (mode==='hosted' && platform==='codecommit') {
+    label.textContent='Repositories to include';
+    help.textContent='Leave all unchecked to include every repository in the account and region, or select the ones you want.';
+    if (manualLabel) manualLabel.textContent='Manual repository list';
+    if (manualHelp) manualHelp.textContent='One repository name per line. Use this when a repository is missing from the listing.';
   } else if (mode==='p4') {
     label.textContent='Depot paths to include';
     help.textContent='Select the folders to profile, or paste depot paths below. Nothing is profiled until at least one path is chosen.';
@@ -1145,6 +1182,7 @@ function choosePlatform(){
   document.querySelector('#gitlab-fields').classList.toggle('hidden', platform!=='gitlab');
   document.querySelector('#bitbucket-fields').classList.toggle('hidden', platform!=='bitbucket');
   document.querySelector('#azure-devops-fields').classList.toggle('hidden', platform!=='azure-devops');
+  document.querySelector('#codecommit-fields').classList.toggle('hidden', platform!=='codecommit');
   document.querySelector('#manual-repos-wrap').classList.toggle('hidden', mode!=='hosted' && mode!=='p4' && mode!=='plastic' && mode!=='svn');
   if (mode!=='hosted' && mode!=='p4' && mode!=='plastic' && mode!=='svn') document.querySelector('#repo-picker-wrap').classList.add('hidden');
   updateRepoPickerCopy();
@@ -1347,6 +1385,10 @@ async function loadHostedRepos(){
     azure_devops_host:document.querySelector('[name=azure_devops_host]')?.value||'',
     azure_devops_api_version:document.querySelector('[name=azure_devops_api_version]')?.value||'',
     azure_devops_project:document.querySelector('[name=azure_devops_project]')?.value||'',
+    aws_access_key_id:document.querySelector('[name=aws_access_key_id]')?.value||'',
+    aws_secret_access_key:document.querySelector('[name=aws_secret_access_key]')?.value||'',
+    aws_session_token:document.querySelector('[name=aws_session_token]')?.value||'',
+    aws_region:document.querySelector('[name=aws_region]')?.value||'',
   };
   if (platform==='github') {
     extra.github_org=document.querySelector('#github-org-select').value;
@@ -1357,6 +1399,8 @@ async function loadHostedRepos(){
   } else if (platform==='bitbucket') {
     extra.bitbucket_workspace=document.querySelector('#bitbucket-workspace').value.trim();
     if (!extra.bitbucket_workspace) { showFormError('Enter a Bitbucket workspace slug first.'); return; }
+  } else if (platform==='codecommit') {
+    if (!extra.aws_region.trim()) { showFormError('Enter the AWS region first.'); return; }
   } else {
     extra.gitlab_group=document.querySelector('#gitlab-group-select').value;
     if (!extra.gitlab_group) return;
@@ -1365,7 +1409,7 @@ async function loadHostedRepos(){
   try {
     const payload=await postDiscover('/discover/repos', extra);
     rememberRepoChecks();
-    renderRepoPicker(payload.items, platform==='gitlab' ? 'No projects found in this group.' : (platform==='bitbucket' ? 'No repositories found in this workspace.' : (platform==='azure-devops' ? 'No repositories found in this organisation.' : 'No repositories found for this selection.')));
+    renderRepoPicker(payload.items, platform==='gitlab' ? 'No projects found in this group.' : (platform==='bitbucket' ? 'No repositories found in this workspace.' : (platform==='azure-devops' ? 'No repositories found in this organisation.' : (platform==='codecommit' ? 'No repositories found in this region.' : 'No repositories found for this selection.'))));
     noteFileSource(platform);
   } catch (error) {
     document.querySelector('#repo-picker-wrap').classList.add('hidden');
@@ -1467,6 +1511,8 @@ function validateForm(){
       if (!isResume && !hasOrg && !hasSelected && !hasManual) {
         errors.push(['azure-devops-org','Enter an organisation, or paste org/project/repo paths in the manual list.']);
       }
+    } else if (data.hosted_platform==='codecommit') {
+      if (!(data.aws_region||'').trim()) errors.push(['codecommit-region','Enter the AWS region (for example us-east-1).']);
     } else if (data.hosted_platform==='bitbucket') {
       const bbToken=(document.querySelector('[name=bitbucket_token]')?.value||'').trim();
       if (!bbToken && !data.bitbucket_token_name.trim()) errors.push(['bitbucket_token','Paste a Bitbucket token, or enter the token key from your file.']);
@@ -1526,6 +1572,7 @@ function readFormSettings(){
     azure_devops_host:data.get('azure_devops_host')||'',
     azure_devops_api_version:data.get('azure_devops_api_version')||'',
     azure_devops_token_name:data.get('azure_devops_token_name')||'azure_devops_token',
+    aws_region:data.get('aws_region')||'',
     workers:data.get('workers')||'4',
     resume_run_dir:data.get('resume_run_dir')||'',
     llm_enabled:!!data.get('llm_enabled'),
@@ -1563,6 +1610,7 @@ function restoreFormSettings(settings){
   setValue('azure_devops_host', settings.azure_devops_host||'');
   setValue('azure_devops_api_version', settings.azure_devops_api_version||'');
   setValue('azure_devops_token_name', settings.azure_devops_token_name||'azure_devops_token');
+  setValue('aws_region', settings.aws_region||'');
   setValue('workers', settings.workers||'4');
   setValue('manual_repos', settings.manual_repos||'');
   document.querySelector('#llm-enabled').checked=!!settings.llm_enabled;
@@ -1615,7 +1663,7 @@ function toast(message, type, title){
   setTimeout(kill, type==='error' ? 7000 : 4500);
 }
 function tokenInField(platform){
-  const name = platform==='gitlab' ? 'gitlab_token' : (platform==='bitbucket' ? 'bitbucket_token' : (platform==='azure-devops' ? 'azure_devops_token' : 'github_token'));
+  const name = platform==='gitlab' ? 'gitlab_token' : (platform==='bitbucket' ? 'bitbucket_token' : (platform==='azure-devops' ? 'azure_devops_token' : (platform==='codecommit' ? 'aws_access_key_id' : 'github_token')));
   return (document.querySelector('[name='+name+']')?.value||'').trim();
 }
 // Validate token format and provide real-time feedback to user
@@ -1675,6 +1723,7 @@ document.querySelector('#load-github-accessible').addEventListener('click', load
 document.querySelector('#load-gitlab-groups').addEventListener('click', loadHostedOrgs);
 document.querySelector('#load-bitbucket-repos').addEventListener('click', loadHostedRepos);
 document.querySelector('#load-azure-devops-repos').addEventListener('click', loadHostedRepos);
+document.querySelector('#load-codecommit-repos').addEventListener('click', loadHostedRepos);
 document.querySelector('#load-gitlab-accessible').addEventListener('click', loadAccessibleGitlabProjects);
 document.querySelector('#github-org-select').addEventListener('change', loadHostedRepos);
 document.querySelector('#gitlab-group-select').addEventListener('change', loadHostedRepos);
@@ -1687,13 +1736,13 @@ document.querySelector('#reset-repo-search').addEventListener('click', ()=>{ doc
 document.querySelector('#refresh-resumable').addEventListener('click', loadResumableRuns);
 // Editing a token invalidates any orgs/repos loaded with the previous one.
 // Also provide real-time token format validation feedback.
-['github_token','gitlab_token','bitbucket_token','azure_devops_token'].forEach(function(n){
+['github_token','gitlab_token','bitbucket_token','azure_devops_token','aws_access_key_id','aws_secret_access_key','aws_session_token'].forEach(function(n){
   const el=document.querySelector('[name='+n+']');
   if(el) {
     el.addEventListener('input', resetDiscoveryResults);
     // Add token format validation feedback
     el.addEventListener('input', ()=>{
-      if (n === 'bitbucket_token' || n === 'azure_devops_token') return;
+      if (n === 'bitbucket_token' || n === 'azure_devops_token' || n.indexOf('aws_')===0) return;
       const platform = n === 'github_token' ? 'github' : 'gitlab';
       validateTokenFormat(platform);
     });
@@ -2273,6 +2322,27 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.respond(HTTPStatus.OK, "application/json", json.dumps({"items": items}))
             return
+        if path in ("/discover/orgs", "/discover/accessible-repos") and fields.get("hosted_platform", [""])[0] == "codecommit":
+            self.respond(
+                HTTPStatus.BAD_REQUEST,
+                "application/json",
+                json.dumps({"error": "CodeCommit has no organisation listing: enter the region and load its repositories."}),
+            )
+            return
+        if path == "/discover/repos" and fields.get("hosted_platform", [""])[0] == "codecommit":
+            try:
+                items = list_codecommit_repos_for_region(read_codecommit_creds(fields))
+                ui_log(f"Discover repos ok platform=codecommit count={len(items)}")
+            except Exception as exc:  # noqa: BLE001 - messages are sanitised (no ARN, account id or key)
+                ui_log("Discover repos failed platform=codecommit", exc=exc)
+                self.respond(
+                    HTTPStatus.BAD_REQUEST,
+                    "application/json",
+                    json.dumps({"error": redact_secrets(str(exc))[:500]}),
+                )
+                return
+            self.respond(HTTPStatus.OK, "application/json", json.dumps({"items": items}))
+            return
         if path == "/discover/orgs":
             platform = fields.get("hosted_platform", ["github"])[0]
             try:
@@ -2650,7 +2720,22 @@ class Handler(BaseHTTPRequestHandler):
                 "azure-devops": "azure_devops_token",
             }.get(platform, "gitlab_token")
             pasted_token = fields.get(pasted_field, [""])[0].strip()
-            if not pasted_token and not have_tokens_file:
+            if platform == "codecommit":
+                pasted_token = fields.get("aws_access_key_id", [""])[0].strip()
+                if (
+                    not pasted_token
+                    and not have_tokens_file
+                    and not os.environ.get("AWS_ACCESS_KEY_ID")
+                    and not os.environ.get("AWS_PROFILE")
+                ):
+                    self.respond(
+                        HTTPStatus.BAD_REQUEST,
+                        "text/plain",
+                        "Paste the AWS access key id and secret above, or create the tokens file "
+                        "(aws_access_key_id, aws_secret_access_key, aws_region).",
+                    )
+                    return
+            elif not pasted_token and not have_tokens_file:
                 self.respond(
                     HTTPStatus.BAD_REQUEST,
                     "text/plain",
@@ -2785,6 +2870,29 @@ class Handler(BaseHTTPRequestHandler):
                     command.extend(["--azure-devops-host", az_host])
                 if az_api:
                     command.extend(["--azure-devops-api-version", az_api])
+            elif platform == "codecommit":
+                region = fields.get("aws_region", [""])[0].strip()
+                if not region and not resume_run_dir:
+                    self.respond(HTTPStatus.BAD_REQUEST, "text/plain", "Enter the AWS region (for example us-east-1).")
+                    return
+                # Keys travel in the environment only (never argv, logs or the archive), as for the other platforms.
+                for field, env_name in (
+                    ("aws_access_key_id", "EXTRACT_AWS_ACCESS_KEY_ID"),
+                    ("aws_secret_access_key", "EXTRACT_AWS_SECRET_ACCESS_KEY"),
+                    ("aws_session_token", "EXTRACT_AWS_SESSION_TOKEN"),
+                ):
+                    value = fields.get(field, [""])[0].strip()
+                    if value:
+                        env_overrides[env_name] = value
+                        register_secrets(value)  # the support bundle is redacted in this process, by value
+                if region:
+                    command.extend(["--codecommit-region", region])
+                if not resume_run_dir:
+                    if selected_repos:
+                        for repo_name in selected_repos:
+                            command.extend(["--codecommit-repo", repo_name])
+                    else:
+                        command.append("--codecommit-all")
             else:
                 self.respond(HTTPStatus.BAD_REQUEST, "text/plain", "Unknown hosted platform.")
                 return
