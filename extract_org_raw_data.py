@@ -58,6 +58,7 @@ import plastic_metrics
 import svn_metrics
 import vcs_extra
 from code_metrics import PR_FIELDS, STRUCTURE_FIELDS, pr_tier_metrics, structure_metrics
+import codecommit_api
 import commit_dedup
 import highlight
 import integrity
@@ -90,6 +91,10 @@ DEFAULT_GITHUB_TOKEN_NAME = "github-data-token"
 DEFAULT_GITLAB_TOKEN_NAME = "gitlab_token"
 DEFAULT_BITBUCKET_TOKEN_NAME = "bitbucket_token"
 DEFAULT_BITBUCKET_EMAIL_NAME = "bitbucket_email"
+DEFAULT_AWS_ACCESS_KEY_ID_NAME = codecommit_api.DEFAULT_ACCESS_KEY_ID_NAME
+DEFAULT_AWS_SECRET_ACCESS_KEY_NAME = codecommit_api.DEFAULT_SECRET_ACCESS_KEY_NAME
+DEFAULT_AWS_SESSION_TOKEN_NAME = codecommit_api.DEFAULT_SESSION_TOKEN_NAME
+DEFAULT_AWS_REGION_NAME = codecommit_api.DEFAULT_REGION_NAME
 BITBUCKET_API = "https://api.bitbucket.org/2.0"
 DEFAULT_AZURE_DEVOPS_TOKEN_NAME = "azure_devops_token"
 DEFAULT_AZURE_DEVOPS_HOST = "dev.azure.com"
@@ -192,8 +197,11 @@ TOKEN_SHAPES_RE = re.compile(
     r"|ATBB[A-Za-z0-9_\-]{20,}|ATATT[A-Za-z0-9_\-=]{20,}|sk-ant-[A-Za-z0-9_\-]{20,})"
 )
 AUTH_HEADER_RE = re.compile(r"((?:Authorization|PRIVATE-TOKEN)\s*[:=]\s*(?:(?:Bearer|Basic|token)\s+)?)\S+", re.I)
-# Secrets that have no recognisable shape (an Azure DevOps PAT, base64 of ":PAT") are registered at run start and
-# masked by value wherever they would appear.
+# AWS: access key ids and ARNs (they carry the account id) can reach a log through a git or boto error.
+AWS_KEY_ID_RE = re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{12,}\b")
+AWS_ARN_RE = re.compile(r"arn:aws[a-z\-]*:[a-z0-9\-]*:[a-z0-9\-]*:\d*:[^\s'\"]+", re.I)
+# Secrets that have no recognisable shape (an Azure DevOps PAT, base64 of ":PAT", an AWS secret key, a session
+# token) are registered at run start and masked by value wherever they would appear.
 _KNOWN_SECRETS: set[str] = set()
 
 
@@ -223,6 +231,8 @@ def redact_secrets(text: str) -> str:
         text = text.replace(secret, "***")
     text = URL_CREDENTIAL_RE.sub(r"\1***:***@", text)
     text = TOKEN_SHAPES_RE.sub("***", text)
+    text = AWS_KEY_ID_RE.sub("***", text)
+    text = AWS_ARN_RE.sub("arn:***", text)
     return AUTH_HEADER_RE.sub(r"\1***", text)
 
 
@@ -337,7 +347,7 @@ SUMMARY_FIELDS = [
     "repo",
     # merged_prs: the hosting platform's count of merged PRs/MRs (blank when the platform was not asked: an offline/local run).
     # local_merges: merge and squash commits found in the history; filled only for runs with no hosting platform (an
-    # offline/local run, Mercurial, Perforce, SVN, Plastic). Never filled for GitHub/GitLab/Bitbucket: a merge commit is not a PR.
+    # offline/local run, Mercurial, Perforce, SVN, Plastic). Never filled for GitHub/GitLab/Bitbucket/CodeCommit: a merge commit is not a PR.
     "merged_prs",
     "local_merges",
     "languages_breakdown",
@@ -418,7 +428,7 @@ SKIP_WALK_DIRS = {
     "obj",
     "packages",
 }
-LOCAL_PLATFORM_ROOTS = frozenset({"github", "gitlab", "bitbucket", "azure-devops", "local"})
+LOCAL_PLATFORM_ROOTS = frozenset({"github", "gitlab", "bitbucket", "azure-devops", "codecommit", "local"})
 LLM_SEMAPHORE = threading.BoundedSemaphore(3)
 LLM_SOURCE_EXTENSIONS = {
     ".py", ".js", ".jsx", ".ts", ".tsx", ".java", ".go", ".rs", ".rb", ".php",
@@ -610,7 +620,7 @@ class LLMConfig:
 
 @dataclass
 class RepoTarget:
-    platform: str  # github | gitlab | bitbucket | azure-devops | local
+    platform: str  # github | gitlab | bitbucket | azure-devops | codecommit | local
     org: str
     full_name: str
     meta: dict[str, Any]
@@ -725,6 +735,13 @@ def log_runtime_diagnostics(log: logging.Logger, args: argparse.Namespace) -> No
         log.info("azure_devops_org=%s", args.azure_devops_org or [])
         log.info("azure_devops_project=%s", args.azure_devops_project or [])
         log.info("azure_devops_repo_count=%s", len(args.azure_devops_repo or []))
+        # Region and repo names only: never a key, secret or session token.
+        log.info(
+            "codecommit_region=%s codecommit_all=%s codecommit_repo_count=%s",
+            getattr(args, "codecommit_region", ""),
+            bool(getattr(args, "codecommit_all", False)),
+            len(getattr(args, "codecommit_repo", None) or []),
+        )
         log.info(
             "github_repo_count=%s gitlab_repo_count=%s",
             len(args.github_repo or []),
@@ -996,7 +1013,7 @@ class JobCheckpoint:
         rows = list(self.rows_by_key.values())
         rows.sort(key=_row_sort_key)
         # local_merges only exists for runs with no hosting platform (Mercurial, Perforce, SVN, Plastic, --offline git):
-        # on GitHub/GitLab/Bitbucket it is always blank, so the column is left out.
+        # on GitHub/GitLab/Bitbucket/CodeCommit it is always blank, so the column is left out.
         fields = SUMMARY_FIELDS
         if not any(str(r.get("local_merges", "")) != "" for r in rows):
             fields = [f for f in SUMMARY_FIELDS if f != "local_merges"]
@@ -1523,6 +1540,44 @@ def fetch_azure_devops_merged_prs(
     return prs
 
 
+# ── AWS CodeCommit ──────────────────────────────────────────────────────────
+#
+# API reads go through boto3 (codecommit_api.py); there is no language or contributor API, so both come from the clone
+# (scc / git authors) as on Bitbucket. Clone approach: git runs the ``git-remote-codecommit`` remote helper on a
+# ``codecommit::<region>://<repo>`` URL and the helper signs the request with AWS_* variables. Our own URL and argv
+# carry no credential and the variables are set in the clone subprocess env only. The helper itself starts
+# ``git remote-http`` with a signed URL: the access key id, the session token and a time-limited SigV4 signature are in
+# that child's argv (visible in ps while the clone runs); the secret access key never is. The run's git hardening does not
+# restrict protocols (no GIT_ALLOW_PROTOCOL / protocol.allow), so the helper is reachable; clone_repo still passes
+# ``-c protocol.codecommit.allow=always`` for this one clone so it keeps working if a stricter default is added.
+# The cloneUrlHttp + credential-helper alternative was not needed.
+
+
+def fetch_codecommit_merged_prs(cc: Any, repo_name: str, secrets: tuple[str, ...] = ()) -> list[dict[str, Any]]:
+    prs = codecommit_api.fetch_merged_prs(cc, repo_name, secrets)
+    for pr in prs:
+        pr["author_is_bot"] = is_bot_login((pr.get("author") or {}).get("nickname") or "")
+    return prs
+
+
+def build_codecommit_client(creds: codecommit_api.CodeCommitCreds) -> Any:
+    """One codecommit client from one boto3 Session. Registers the secrets for log redaction."""
+    register_secrets(*creds.secrets)
+    return codecommit_api.make_client(creds, "codecommit", codecommit_api.make_session(creds))
+
+
+def build_codecommit_context(creds: codecommit_api.CodeCommitCreds) -> codecommit_api.CodeCommitContext:
+    """The run's one shared client and the account id (one sts call). Boto3 clients are thread-safe, so every worker
+    uses this client: one adaptive rate limiter and one credential resolution for the whole run. The account id is
+    registered for redaction by value and is used for the repo identity only."""
+    register_secrets(*creds.secrets)
+    session = codecommit_api.make_session(creds)
+    client = codecommit_api.make_client(creds, "codecommit", session)
+    account = codecommit_api.account_id(codecommit_api.make_client(creds, "sts", session), creds.secrets)
+    register_secrets(account)
+    return codecommit_api.CodeCommitContext(creds=creds, client=client, account_id=account)
+
+
 # ── git / scc ───────────────────────────────────────────────────────────────
 
 
@@ -1674,11 +1729,17 @@ def clone_repo(
     retries: int = DEFAULT_CLONE_RETRIES,
     log: logging.Logger | None = None,
     extended_timeout: int = DEFAULT_CLONE_EXTENDED_TIMEOUT_SECONDS,
+    extra_env: dict[str, str] | None = None,
+    drop_env: tuple[str, ...] = (),
+    allow_protocol: str = "",
 ) -> None:
     """Clone with a few retries. ``timeout`` is a no-progress limit, not a wall clock (see _run_clone_process), so
     many big clones sharing one link slow down instead of all being killed and restarted from zero together.
     When the last try fails on a timeout or network error, one more runs with ``extended_timeout`` as the stall
-    limit; if that fails too the error is raised and the run moves on."""
+    limit; if that fails too the error is raised and the run moves on.
+
+    ``extra_env`` / ``drop_env`` are applied to the clone subprocess only (AWS credentials for CodeCommit: never in our
+    URL or argv). ``allow_protocol`` names one remote-helper protocol to allow for this clone (``protocol.<name>.allow``)."""
     attempts = max(1, retries + 1)
     attempt = 0
     attempt_timeout = timeout
@@ -1689,10 +1750,14 @@ def clone_repo(
             shutil.rmtree(dest, ignore_errors=True)
         dest.parent.mkdir(parents=True, exist_ok=True)
         env = git_env({"GIT_LFS_SKIP_SMUDGE": "1"})
+        for name in drop_env:
+            env.pop(name, None)
+        env.update(extra_env or {})
+        protocol_args = ("-c", f"protocol.{allow_protocol}.allow=always") if allow_protocol else ()
         timed_out: subprocess.TimeoutExpired | None = None
         try:
             proc = _run_clone_process(
-                ["git", *GIT_HARDEN_ARGS, "clone", "--progress", "--recurse-submodules=0", url, str(dest)],
+                ["git", *GIT_HARDEN_ARGS, *protocol_args, "clone", "--progress", "--recurse-submodules=0", url, str(dest)],
                 timeout=attempt_timeout,
                 env=env,
             )
@@ -3152,6 +3217,18 @@ def list_azure_devops_repos_for_org(
     ]
 
 
+def list_codecommit_repo_objects(creds: "codecommit_api.CodeCommitCreds") -> list[dict[str, Any]]:
+    """Every repository in the credentials' account and region (the CodeCommit counterpart of a workspace)."""
+    return codecommit_api.list_repos(build_codecommit_client(creds), creds.region, creds.secrets)
+
+
+def list_codecommit_repos_for_region(creds: "codecommit_api.CodeCommitCreds") -> list[dict[str, str]]:
+    return [
+        {"id": str(repo["full_name"]), "name": str(repo["full_name"]), "archived": False}
+        for repo in list_codecommit_repo_objects(creds)
+    ]
+
+
 def filter_local_targets(
     targets: list[RepoTarget], selectors: list[str]
 ) -> list[RepoTarget]:
@@ -3212,14 +3289,18 @@ def _id_platform_host(
     target: "RepoTarget", github_host: str, gitlab_host: str, azure_devops_host: str = DEFAULT_AZURE_DEVOPS_HOST
 ) -> tuple[str, str]:
     """(platform, bare host) from the run's own settings; blank for local/offline and non-git targets. Never guessed."""
-    if target.vcs != "git" or target.platform not in ("github", "gitlab", "bitbucket", "azure-devops"):
+    if target.vcs != "git" or target.platform not in ("github", "gitlab", "bitbucket", "azure-devops", "codecommit"):
         return "", ""
-    host = {
-        "github": github_host,
-        "gitlab": gitlab_host,
-        "bitbucket": "bitbucket.org",
-        "azure-devops": azure_devops_host,
-    }[target.platform]
+    if target.platform == "codecommit":
+        # git-codecommit.<region>.amazonaws.com; full_name is the repository name
+        host = codecommit_api.codecommit_host(str((target.meta or {}).get("region") or ""))
+    else:
+        host = {
+            "github": github_host,
+            "gitlab": gitlab_host,
+            "bitbucket": "bitbucket.org",
+            "azure-devops": azure_devops_host,
+        }[target.platform]
     host = re.sub(r"^https?://", "", (host or "").strip()).rstrip("/").lower()
     if target.platform == "azure-devops":
         host = host.split("/", 1)[0]  # the collection path is part of the source path, not of the host
@@ -3404,6 +3485,7 @@ def process_repo(
     azure_devops_token_name: str = DEFAULT_AZURE_DEVOPS_TOKEN_NAME,
     azure_devops_host: str = DEFAULT_AZURE_DEVOPS_HOST,
     azure_devops_api_version: str = AZURE_DEVOPS_API_VERSION,
+    codecommit_ctx: "codecommit_api.CodeCommitContext | None" = None,
     llm_config: LLMConfig | None,
     run_dir: Path,
     clones_dir: Path,
@@ -3418,6 +3500,8 @@ def process_repo(
     org = target.org
     repo = target.full_name.split("/")[-1]
     slug = safe_name(target.full_name.replace("/", "__"))
+    if not slug.strip("."):  # "." / ".." would resolve to a parent folder that clone_repo empties
+        slug = "_" + (slug or "repo")
     api_dir = run_dir / "api" / slug
     git_dir = run_dir / "git" / slug
     api_dir.mkdir(parents=True, exist_ok=True)
@@ -3463,6 +3547,7 @@ def process_repo(
     # PR-tier percentages exist only when the platform API supplied PR detail;
     # git-history and local runs leave them blank rather than guessing.
     pr_tiers: tuple[dict[str, Any], list[dict[str, Any]]] | None = None
+    clone_kwargs: dict[str, Any] = {}
     try:
         if target.platform == "github":
             token = github_token_fn() if github_token_fn else tokens[github_token_name]
@@ -3545,6 +3630,29 @@ def process_repo(
             pr_tiers = pr_tier_metrics("azure-devops", prs)
 
             clone_url = azure_devops_clone_url(target.full_name, token, azure_devops_host)
+        elif target.platform == "codecommit":
+            if codecommit_ctx is None:
+                raise RuntimeError("CodeCommit credentials missing")
+            codecommit_creds = codecommit_ctx.creds
+            secrets = codecommit_creds.secrets
+            cc_client = codecommit_ctx.client  # shared by every worker: no per-repo session or client
+            cc_repo = codecommit_api.validate_repo_name(target.full_name)
+            row["repo_created_at"] = meta.get("created_at") or ""
+            row["primary_language"] = ""
+            row["default_branch"] = meta.get("default_branch") or ""  # blank for an empty repository
+
+            # No language or contributor API: both come from the clone (scc / git authors) below.
+            prs = fetch_codecommit_merged_prs(cc_client, cc_repo, secrets)
+            write_json(api_dir / "merged_prs.json", prs)
+            row["merged_prs"] = len(prs)
+            pr_tiers = pr_tier_metrics("codecommit", prs)  # no file/review data in the list: tiers stay blank
+
+            clone_url = codecommit_api.clone_url(codecommit_creds.region, cc_repo)
+            clone_kwargs = dict(
+                extra_env=codecommit_api.clone_env(codecommit_creds),
+                drop_env=codecommit_api.CLONE_ENV_DROP if codecommit_creds.explicit else (),
+                allow_protocol="codecommit",
+            )
         else:
             if is_p4:
                 p4_scope = str((target.meta.get("p4") or {}).get("depot_path") or "")
@@ -3590,21 +3698,27 @@ def process_repo(
                 retries=clone_retries,
                 log=log,
                 extended_timeout=clone_extended_timeout,
+                **clone_kwargs,
             )
 
         # Repo identity: from the untouched clone, before any checkout/branch selection and before redaction.
         # The remote is built from host + full_name, never from the tokenised clone URL.
         id_platform, id_host = _id_platform_host(target, github_host, gitlab_host, azure_devops_host)
         id_collection = azure_devops_split_host(azure_devops_host)[2] if id_platform == "azure-devops" else ""
+        if target.platform == "codecommit":
+            # "<account id>/<repo>" with the host given, the canonical form in repo_id_vectors.json: this keeps the
+            # source_key account-unique. The account id goes into the hash only, never into an output. Without it
+            # (no shared context) the key stays blank rather than guessed.
+            id_remote = (
+                f"{codecommit_ctx.account_id}/{target.full_name}" if codecommit_ctx and codecommit_ctx.account_id else None
+            )
+        elif id_platform == "azure-devops":
+            id_remote = f"https://{id_host}/{id_collection + '/' if id_collection else ''}{target.full_name}"
+        else:
+            id_remote = f"{id_host}/{target.full_name}"
         ids = repo_id.compute(
             str(clone_path) if target.vcs == "git" else None,
-            remote=(
-                f"https://{id_host}/{id_collection + '/' if id_collection else ''}{target.full_name}"
-                if id_platform == "azure-devops"
-                else f"{id_host}/{target.full_name}"
-            )
-            if id_host
-            else None,
+            remote=id_remote if id_host else None,
             host=id_host or None,
             default_branch=row["default_branch"] if row["default_branch"] != "not_collected_offline" else None,
             vcs=target.vcs,
@@ -3841,11 +3955,11 @@ def process_repo(
                 git_stats["human_authors"] + git_stats["bot_authors"]
             )
 
-        if target.platform in ("bitbucket", "azure-devops"):
+        if target.platform in ("bitbucket", "azure-devops", "codecommit"):
             row["contributor_count"] = (
                 git_stats["human_authors"] + git_stats["bot_authors"]
             )
-        if target.platform == "azure-devops":
+        if target.platform in ("azure-devops", "codecommit"):
             # No language API: derive both language columns from SCC code LOC (the local-target path does the same).
             row["primary_language"], row["languages_breakdown"] = scc_languages_breakdown(scc)
 
@@ -4186,6 +4300,7 @@ def build_targets(
     github_token_name: str,
     gitlab_token_name: str,
     github_token_fn: Callable[[], str] | None = None,
+    codecommit_ctx: "codecommit_api.CodeCommitContext | None" = None,
 ) -> list[RepoTarget]:
     targets: list[RepoTarget] = []
 
@@ -4357,13 +4472,41 @@ def build_targets(
                         meta={**meta, **az_settings},
                     )
                 )
+    # Names only: a pasted "<account>/<repo>" from an older picker still works.
+    cc_repos = [r.strip().split("/")[-1] for r in (getattr(args, "codecommit_repo", None) or []) if r.strip()]
+    if getattr(args, "codecommit_all", False) or cc_repos:
+        if codecommit_ctx is None:
+            raise SystemExit("CodeCommit needs credentials and a region (see --codecommit-region)")
+        cc_org = codecommit_ctx.org  # codecommit-<region>: the account id never becomes an org, path or label
+        try:
+            if getattr(args, "codecommit_all", False):
+                cc_targets = [
+                    RepoTarget(platform="codecommit", org=cc_org, full_name=str(meta["full_name"]), meta=meta)
+                    for meta in codecommit_api.list_repos(
+                        codecommit_ctx.client, codecommit_ctx.region, codecommit_ctx.creds.secrets
+                    )
+                ]
+                if cc_repos:
+                    cc_targets = filter_local_targets(cc_targets, cc_repos)
+                targets.extend(cc_targets)
+            else:
+                for name in cc_repos:
+                    meta = codecommit_api.fetch_repo(
+                        codecommit_ctx.client, name, codecommit_ctx.region, codecommit_ctx.creds.secrets
+                    )
+                    targets.append(
+                        RepoTarget(platform="codecommit", org=cc_org, full_name=str(meta["full_name"]), meta=meta)
+                    )
+        except codecommit_api.CodeCommitError as exc:
+            raise SystemExit(str(exc)) from exc
 
     if not targets:
         raise SystemExit(
             "Provide --github-org / --github-repo / --github-accessible / "
             "--gitlab-group / --gitlab-repo / --gitlab-accessible / "
             "--bitbucket-workspace / --bitbucket-repo / "
-            "--azure-devops-org / --azure-devops-repo"
+            "--azure-devops-org / --azure-devops-repo / "
+            "--codecommit-all / --codecommit-repo"
         )
     # De-duplicate by platform + full_name while preserving order.
     seen: set[tuple[str, str]] = set()
@@ -4567,6 +4710,26 @@ def main() -> int:
         "--azure-devops-token-name",
         default=DEFAULT_AZURE_DEVOPS_TOKEN_NAME,
         help=f"Key in tokens file for the Azure DevOps PAT (default: {DEFAULT_AZURE_DEVOPS_TOKEN_NAME})",
+    )
+    parser.add_argument(
+        "--aws-access-key-id-name",
+        default=DEFAULT_AWS_ACCESS_KEY_ID_NAME,
+        help=f"Key in tokens file for the AWS access key id (default: {DEFAULT_AWS_ACCESS_KEY_ID_NAME})",
+    )
+    parser.add_argument(
+        "--aws-secret-access-key-name",
+        default=DEFAULT_AWS_SECRET_ACCESS_KEY_NAME,
+        help=f"Key in tokens file for the AWS secret access key (default: {DEFAULT_AWS_SECRET_ACCESS_KEY_NAME})",
+    )
+    parser.add_argument(
+        "--aws-session-token-name",
+        default=DEFAULT_AWS_SESSION_TOKEN_NAME,
+        help=f"Key in tokens file for an optional AWS session token (default: {DEFAULT_AWS_SESSION_TOKEN_NAME})",
+    )
+    parser.add_argument(
+        "--aws-region-name",
+        default=DEFAULT_AWS_REGION_NAME,
+        help=f"Key in tokens file for the AWS region (default: {DEFAULT_AWS_REGION_NAME})",
     )
     parser.add_argument(
         "--github-app",
@@ -4793,6 +4956,28 @@ def main() -> int:
             "With --azure-devops-org: include only matching names or paths"
         ),
     )
+    parser.add_argument(
+        "--codecommit-region",
+        default="",
+        help=(
+            "AWS region of the CodeCommit repositories (required with --codecommit-all / --codecommit-repo; "
+            "else EXTRACT_AWS_REGION, the tokens file's aws_region, or AWS_REGION)"
+        ),
+    )
+    parser.add_argument(
+        "--codecommit-all",
+        action="store_true",
+        help="Include every CodeCommit repository in the credentials' account and --codecommit-region",
+    )
+    parser.add_argument(
+        "--codecommit-repo",
+        action="append",
+        default=[],
+        help=(
+            "CodeCommit repository name (repeatable). Alone: analyse these repositories. "
+            "With --codecommit-all: include only matching names"
+        ),
+    )
     args = parser.parse_args()
 
     if args.ui:
@@ -4887,7 +5072,7 @@ def main() -> int:
     if args.local_repos_dir and not args.hg:
         raise SystemExit(
             "--local-repos-dir is only supported with --hg: analysing local git clones (offline mode) was removed. "
-            "Use a GitHub, GitLab, Bitbucket or Azure DevOps target."
+            "Use a GitHub, GitLab, Bitbucket, Azure DevOps or CodeCommit target."
         )
     if args.hg and not args.local_repos_dir and resumed_targets is None:
         raise SystemExit("--hg requires --local-repos-dir")
@@ -4902,9 +5087,11 @@ def main() -> int:
         or args.bitbucket_repo
         or args.azure_devops_org
         or args.azure_devops_repo
+        or args.codecommit_all
+        or args.codecommit_repo
     ):
         raise SystemExit(
-            "--offline cannot be combined with GitHub, GitLab, Bitbucket or Azure DevOps targets"
+            "--offline cannot be combined with GitHub, GitLab, Bitbucket, Azure DevOps or CodeCommit targets"
         )
     if args.llm and not os.environ.get("OPENAI_API_KEY", "").strip():
         raise SystemExit(
@@ -4921,6 +5108,10 @@ def main() -> int:
     ui_bitbucket_token = os.environ.get("EXTRACT_BITBUCKET_TOKEN", "").strip()
     ui_bitbucket_email = os.environ.get("EXTRACT_BITBUCKET_EMAIL", "").strip()
     ui_azure_devops_token = os.environ.get("EXTRACT_AZURE_DEVOPS_TOKEN", "").strip()
+    # CodeCommit: EXTRACT_AWS_ACCESS_KEY_ID / _SECRET_ACCESS_KEY / _SESSION_TOKEN / _REGION (resolved below).
+    codecommit_wanted = bool(args.codecommit_all or args.codecommit_repo) or any(
+        t.platform == "codecommit" for t in (resumed_targets or [])
+    )
     # Offline mode analyses local clones only and never uses API tokens.
     # Skip loading so a Docker bind-mount directory at the default path
     # (created when the host tokens file was missing) cannot abort the run.
@@ -4940,6 +5131,7 @@ def main() -> int:
             not args.list_installations
             and not args.github_app
             and not (ui_github_token or ui_gitlab_token or ui_bitbucket_token or ui_azure_devops_token)
+            and not codecommit_wanted  # CodeCommit may use the standard AWS credential chain: no tokens file needed
         ):
             raise SystemExit(f"Tokens file not found: {args.tokens_file}")
         # A UI-pasted token overrides / creates the matching key so the rest of
@@ -4962,6 +5154,35 @@ def main() -> int:
 
     if args.list_installations:
         return cmd_list_installations(args, tokens)
+
+    codecommit_creds: codecommit_api.CodeCommitCreds | None = None
+    codecommit_ctx: codecommit_api.CodeCommitContext | None = None
+    if codecommit_wanted and not args.offline:
+        resumed_region = next(
+            (str((t.meta or {}).get("region") or "") for t in (resumed_targets or []) if t.platform == "codecommit"), ""
+        )
+        try:
+            codecommit_creds = codecommit_api.resolve_creds(
+                args.codecommit_region or resumed_region,
+                tokens,
+                os.environ,
+                key_id_name=args.aws_access_key_id_name,
+                secret_name=args.aws_secret_access_key_name,
+                token_name=args.aws_session_token_name,
+                region_name=args.aws_region_name,
+            )
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
+        register_secrets(*codecommit_creds.secrets)
+        if not shutil.which("git-remote-codecommit"):
+            raise SystemExit(
+                "CodeCommit clones need the `git-remote-codecommit` helper on PATH (pip install git-remote-codecommit)."
+            )
+        # ONE client and ONE sts call for the whole run (listing, every worker, every retry pass).
+        try:
+            codecommit_ctx = build_codecommit_context(codecommit_creds)
+        except codecommit_api.CodeCommitError as exc:
+            raise SystemExit(str(exc)) from exc
 
     if not shutil.which("scc"):
         raise SystemExit("scc not found on PATH — install with: brew install scc")
@@ -5016,6 +5237,7 @@ def main() -> int:
                 github_token_name,
                 args.gitlab_token_name,
                 github_token_fn=github_token_fn,
+                codecommit_ctx=codecommit_ctx,
             )
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -5040,6 +5262,8 @@ def main() -> int:
             label = args.bitbucket_workspace[0]
         elif args.azure_devops_org:
             label = args.azure_devops_org[0]
+        elif args.codecommit_all:
+            label = f"codecommit-{args.codecommit_region or 'all'}"
         elif args.github_accessible:
             label = "github-accessible"
         elif args.gitlab_accessible:
@@ -5052,6 +5276,8 @@ def main() -> int:
             label = args.bitbucket_repo[0].replace("/", "_")
         elif args.azure_devops_repo:
             label = args.azure_devops_repo[0].replace("/", "_")
+        elif args.codecommit_repo:
+            label = args.codecommit_repo[0].replace("/", "_")
         else:
             label = "repos"
         run_dir = args.output_dir / f"raw-extract-{safe_name(label)}-{stamp}"
@@ -5148,6 +5374,7 @@ def main() -> int:
             azure_devops_token_name=args.azure_devops_token_name,
             azure_devops_host=args.azure_devops_host,
             azure_devops_api_version=args.azure_devops_api_version,
+            codecommit_ctx=codecommit_ctx,
             github_token_fn=github_token_fn,
             llm_config=llm_config,
             run_dir=run_dir,

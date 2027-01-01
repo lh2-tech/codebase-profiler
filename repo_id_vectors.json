@@ -192,6 +192,36 @@
    "host": "dev.azure.com",
    "path": "org/my proj/repo",
    "source_key": "s1-7c65596f777997b47918e91f85a3114b"
+  },
+  {
+   "name": "codecommit account/repo + host",
+   "input": {
+    "remote": "123456789012/Widgets",
+    "host": "git-codecommit.us-east-1.amazonaws.com"
+   },
+   "host": "git-codecommit.us-east-1.amazonaws.com",
+   "path": "123456789012/widgets",
+   "source_key": "s1-d23cfdf3887b7f9ff7360597e34cf6f0"
+  },
+  {
+   "name": "codecommit other region",
+   "input": {
+    "remote": "123456789012/widgets",
+    "host": "git-codecommit.eu-west-2.amazonaws.com"
+   },
+   "host": "git-codecommit.eu-west-2.amazonaws.com",
+   "path": "123456789012/widgets",
+   "source_key": "s1-968e13d14b76e8e557d8d9807512c1f8"
+  },
+  {
+   "name": "codecommit china region",
+   "input": {
+    "remote": "123456789012/widgets",
+    "host": "git-codecommit.cn-north-1.amazonaws.com.cn"
+   },
+   "host": "git-codecommit.cn-north-1.amazonaws.com.cn",
+   "path": "123456789012/widgets",
+   "source_key": "s1-e3b2b94d2fb55432cd62b199d6a9acdf"
   }
  ],
  "uid": [

@@ -164,6 +164,29 @@ class TokenLeakTests(unittest.TestCase):
         self.assertIn("ui.log", names)
         self.assertNotIn(FAKE, blob)
 
+    def test_support_bundle_masks_a_registered_aws_secret(self):
+        """An AWS secret key has no recognisable shape: it is masked by value once /start has registered it."""
+        aws_secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+        ex._KNOWN_SECRETS.clear()
+        self.addCleanup(ex._KNOWN_SECRETS.clear)
+        ex.register_secrets(aws_secret)
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "raw-extracts"
+            run = out / "raw-extract-x"
+            (run / "logs").mkdir(parents=True)
+            (run / "logs" / "extract.log").write_text(f"ERROR boom {aws_secret}\n")
+            support = out / "support-logs"
+            support.mkdir()
+            (support / "ui.log").write_text("x\n")
+            state = {"run_dir": str(run), "log": [f"child said {aws_secret}"], "phase": "running"}
+            with mock.patch.object(ui, "DEFAULT_OUTPUT", out), mock.patch.object(ui, "SUPPORT_LOG_DIR", support), \
+                    mock.patch.object(ui, "UI_LOG_PATH", support / "ui.log"), mock.patch.dict(ui.STATE, state):
+                bundle = ui.build_support_bundle()
+            with zipfile.ZipFile(bundle) as zf:
+                blob = "".join(zf.read(n).decode() for n in zf.namelist())
+        self.assertNotIn(aws_secret, blob)
+        self.assertIn("***", blob)
+
 
 if __name__ == "__main__":
     unittest.main()
