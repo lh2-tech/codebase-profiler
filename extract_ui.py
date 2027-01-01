@@ -44,8 +44,12 @@ import p4_metrics  # noqa: E402
 import plastic_metrics  # noqa: E402
 import svn_metrics  # noqa: E402
 import highlight  # noqa: E402
+from count_merged_prs import validate_azure_devops_host  # noqa: E402
 from extract_org_raw_data import (  # noqa: E402
     discover_local_repositories,
+    list_azure_devops_repos_for_org,
+    register_azure_devops_pat,
+    validate_azure_devops_api_version,
     list_bitbucket_repos_for_workspace,
     list_github_accessible_repos,
     list_github_orgs_for_token,
@@ -133,6 +137,7 @@ def safe_form_settings_for_logs(settings: dict[str, Any] | None) -> dict[str, An
         "gitlab_token",
         "bitbucket_token",
         "bitbucket_email",
+        "azure_devops_token",
     }
     return {
         key: value
@@ -279,6 +284,39 @@ def read_bitbucket_credentials(fields: dict[str, list[str]]) -> tuple[str, str]:
     return tokens[token_name], (tokens.get(email_name, "") if email_name else "")
 
 
+def read_azure_devops_token(fields: dict[str, list[str]]) -> str:
+    """The pasted PAT wins; otherwise read it from the tokens file under the given key."""
+    pasted = fields.get("azure_devops_token", [""])[0].strip()
+    if pasted:
+        register_azure_devops_pat(pasted)
+        return pasted
+    tokens_file = Path(default_tokens_file())
+    if not tokens_file.is_file():
+        raise ValueError(
+            "Paste a token above, or add the mounted tokens file "
+            f"({tokens_file})."
+        )
+    tokens = parse_tokens_file(tokens_file)
+    token_name = fields.get("azure_devops_token_name", ["azure_devops_token"])[0].strip() or "azure_devops_token"
+    if token_name not in tokens:
+        raise ValueError(f"Missing {token_name!r} in tokens file")
+    register_azure_devops_pat(tokens[token_name])
+    return tokens[token_name]
+
+
+def normalize_azure_devops_host(raw: str) -> str:
+    """Bare host, optionally with a scheme and a collection path (on-prem Azure DevOps Server); empty means
+    dev.azure.com. Same rules as the extractor's --azure-devops-host."""
+    value = (raw or "").strip()
+    return validate_azure_devops_host(value, name="Azure DevOps host") if value else ""
+
+
+def normalize_azure_devops_api_version(raw: str) -> str:
+    """Empty means the extractor's default."""
+    value = (raw or "").strip()
+    return validate_azure_devops_api_version(value, name="Azure DevOps api-version") if value else ""
+
+
 def extract_form_settings(fields: dict[str, list[str]]) -> dict[str, Any]:
     llm_enabled = fields.get("llm_enabled", [""])[0] == "on"
     selected = extract_selected_repos(fields)
@@ -306,6 +344,12 @@ def extract_form_settings(fields: dict[str, list[str]]) -> dict[str, Any]:
         "bitbucket_token_name": fields.get("bitbucket_token_name", ["bitbucket_token"])[0].strip()
         or "bitbucket_token",
         "bitbucket_email_name": fields.get("bitbucket_email_name", ["bitbucket_email"])[0].strip(),
+        "azure_devops_org": fields.get("azure_devops_org", [""])[0].strip(),
+        "azure_devops_project": fields.get("azure_devops_project", [""])[0].strip(),
+        "azure_devops_host": fields.get("azure_devops_host", [""])[0].strip(),
+        "azure_devops_api_version": fields.get("azure_devops_api_version", [""])[0].strip(),
+        "azure_devops_token_name": fields.get("azure_devops_token_name", ["azure_devops_token"])[0].strip()
+        or "azure_devops_token",
         "workers": fields.get("workers", ["4"])[0].strip() or "4",
         "resume_run_dir": fields.get("resume_run_dir", [""])[0].strip(),
         "llm_enabled": llm_enabled,
@@ -319,6 +363,8 @@ def extract_form_settings(fields: dict[str, list[str]]) -> dict[str, Any]:
 def read_token_from_fields(fields: dict[str, list[str]], platform: str) -> str:
     if platform == "bitbucket":
         return read_bitbucket_credentials(fields)[0]
+    if platform == "azure-devops":
+        return read_azure_devops_token(fields)
     # A token pasted into the UI takes priority and is used as-is (in memory
     # only). An empty field falls back to the mounted tokens file + key name.
     pasted_field = "github_token" if platform == "github" else "gitlab_token"
@@ -945,7 +991,7 @@ __DOCKER_NOTICE__
   <label class="choice"><input type="radio" name="mode" value="p4"> <strong>Perforce (server)</strong><span class="small">Depot paths on a Perforce (Helix Core) server. Read-only; needs <code>p4</code>.</span></label>
   <label class="choice"><input type="radio" name="mode" value="plastic"> <strong>Plastic SCM (server)</strong><span class="small">Repositories on a Plastic SCM / Unity Version Control server. Read-only; needs <code>cm</code> on this computer (not in the Docker image).</span></label>
   <label class="choice"><input type="radio" name="mode" value="svn"> <strong>Subversion (URL)</strong><span class="small">Repository URLs (http, https, svn, svn+ssh, file). Read-only; needs <code>svn</code> on the machine running this UI.</span></label>
-  <label class="choice"><input type="radio" name="mode" value="hosted" checked> <strong>Hosted platform</strong><span class="small">Connect to a GitHub organisation, GitLab group or Bitbucket workspace with a token file.</span></label>
+  <label class="choice"><input type="radio" name="mode" value="hosted" checked> <strong>Hosted platform</strong><span class="small">Connect to a GitHub organisation, GitLab group, Bitbucket workspace or Azure DevOps organisation with a token file.</span></label>
 </div></div>
 <div class="card">
   <div id="hg-fields" class="hidden">
@@ -984,11 +1030,12 @@ __DOCKER_NOTICE__
     <p class="notice"><strong>Perforce:</strong> each depot path becomes one repository row. Load the depots to pick top-level folders, or paste paths such as <code>//depot/project</code> below. History is the submitted changelists touching the path; integration changelists count as merges. The password or ticket is never written to disk, logs or the output archive.</p>
   </div>
   <div id="hosted-fields" class="hidden">
-    <label class="field">Platform</label><select id="hosted-platform" name="hosted_platform"><option value="github">GitHub</option><option value="gitlab">GitLab</option><option value="bitbucket">Bitbucket</option></select>
+    <label class="field">Platform</label><select id="hosted-platform" name="hosted_platform"><option value="github">GitHub</option><option value="gitlab">GitLab</option><option value="bitbucket">Bitbucket</option><option value="azure-devops">Azure DevOps</option></select>
     <p class="notice">Paste a token below to use it for this run only — it is held in memory and never written to disk, logs, or the output archive. Leave the token box blank to read the credential from the mounted <code>tokens</code> file instead.</p>
     <div id="github-fields"><label class="field">GitHub token <span class="small">(PRIMARY METHOD)</span></label><input name="github_token" type="password" autocomplete="off" spellcheck="false" placeholder="Paste token here (ghp_… / github_pat_…)"><div id="github-token-feedback" class="token-feedback"></div><label class="field">GitHub token key <span class="small">(FALLBACK: only used when the token box above is empty)</span></label><input name="github_token_name" value="data-lh2-github-token" placeholder="Key in the token file"><label class="field">Organisation</label><div class="inline-actions"><button type="button" id="load-github-orgs" class="secondary">Load organisations</button><button type="button" id="load-github-accessible" class="secondary">Load accessible repositories</button></div><select name="github_org" id="github-org-select"><option value="">Choose an organisation (optional if using accessible repos or manual list)</option></select><p class="notice">Organisation listing only shows orgs you belong to. Use <strong>Load accessible repositories</strong> for direct collaborator access, or paste <code>owner/repo</code> names below.</p><label class="choice" style="margin-top:12px;display:flex;align-items:center"><input id="github-accessible" type="checkbox" name="github_accessible"><strong>Analyse every accessible repository</strong><span class="small">Runs against all repos this token can access (owner, collaborator, and org member).</span></label></div>
     <div id="gitlab-fields" class="hidden"><label class="field">GitLab token <span class="small">(PRIMARY METHOD)</span></label><input name="gitlab_token" type="password" autocomplete="off" spellcheck="false" placeholder="Paste token here (glpat-…)"><div id="gitlab-token-feedback" class="token-feedback"></div><label class="field">GitLab token key <span class="small">(FALLBACK: only used when the token box above is empty)</span></label><input name="gitlab_token_name" value="gitlab_token" placeholder="Key in the token file"><label class="field">GitLab host / base URL</label><input name="gitlab_host" id="gitlab-host" value="" placeholder="https://gitlab.com"><p class="notice">Optional. Use a full URL for self-hosted GitLab (for example <code>https://gitlab.example.com</code>). Leave blank for gitlab.com.</p><label class="field">Group</label><div class="inline-actions"><button type="button" id="load-gitlab-groups" class="secondary">Load groups</button><button type="button" id="load-gitlab-accessible" class="secondary">Load all projects</button></div><select name="gitlab_group" id="gitlab-group-select"><option value="">Choose a group (optional if using all projects or manual list)</option></select><p class="notice">Group listing shows groups you belong to. Use <strong>Load all projects</strong> for every project this token can access via membership, or paste <code>group/project</code> paths below.</p><label class="choice" style="margin-top:12px;display:flex;align-items:center"><input id="gitlab-accessible" type="checkbox" name="gitlab_accessible"><strong>Analyse every accessible project</strong><span class="small">Runs against all GitLab projects this token can access (membership).</span></label></div>
     <div id="bitbucket-fields" class="hidden"><label class="field">Bitbucket token <span class="small">(PRIMARY METHOD)</span></label><input name="bitbucket_token" type="password" autocomplete="off" spellcheck="false" placeholder="Paste token here (ATATT… API token, or a workspace / repository access token)"><label class="field">Atlassian email <span class="small">(needed for API tokens; leave blank for workspace / repository access tokens)</span></label><input name="bitbucket_email" type="text" autocomplete="off" spellcheck="false" placeholder="you@example.com"><label class="field">Bitbucket token key <span class="small">(FALLBACK: only used when the token box above is empty)</span></label><input name="bitbucket_token_name" value="bitbucket_token" placeholder="Key in the token file"><label class="field">Bitbucket email key <span class="small">(FALLBACK: clear it to send the file token as a Bearer)</span></label><input name="bitbucket_email_name" value="bitbucket_email" placeholder="Key in the token file"><label class="field">Workspace<span class="req">*</span></label><input name="bitbucket_workspace" id="bitbucket-workspace" value="" placeholder="workspace-slug" autocomplete="off"><div class="inline-actions"><button type="button" id="load-bitbucket-repos" class="secondary">Load repositories</button></div><p class="notice">Bitbucket Cloud cannot list every workspace a token can reach, so enter the workspace slug (the part after <code>bitbucket.org/</code>), then load its repositories to pick a subset or paste <code>workspace/repo</code> paths below. Needs scopes <code>read:repository:bitbucket</code> and <code>read:pullrequest:bitbucket</code>. Git cloning uses <code>x-token-auth</code> automatically.</p></div>
+    <div id="azure-devops-fields" class="hidden"><label class="field">Azure DevOps token <span class="small">(PRIMARY METHOD)</span></label><input name="azure_devops_token" type="password" autocomplete="off" spellcheck="false" placeholder="Paste a personal access token (PAT) here"><label class="field">Azure DevOps token key <span class="small">(FALLBACK: only used when the token box above is empty)</span></label><input name="azure_devops_token_name" value="azure_devops_token" placeholder="Key in the token file"><label class="field">Azure DevOps host</label><input name="azure_devops_host" id="azure-devops-host" value="" placeholder="dev.azure.com"><p class="notice">Optional. Leave blank for Azure DevOps Services (<code>dev.azure.com</code>); enter the host for Azure DevOps Server (on-prem), with its collection path if it has one (for example <code>server.corp/tfs/DefaultCollection</code>; the organisation below is then only a label, use the collection name).</p><label class="field">API version <span class="small">(optional)</span></label><input name="azure_devops_api_version" id="azure-devops-api-version" value="" placeholder="7.1"><p class="notice">Default 7.1 needs Azure DevOps Services or Azure DevOps Server 2022.1 or newer. Older servers need <code>6.0</code> (Server 2020) or <code>5.0</code> (Server 2019).</p><label class="field">Organisation<span class="req">*</span></label><input name="azure_devops_org" id="azure-devops-org" value="" placeholder="organisation" autocomplete="off"><label class="field">Project <span class="small">(optional: blank means every project)</span></label><input name="azure_devops_project" id="azure-devops-project" value="" placeholder="project" autocomplete="off"><div class="inline-actions"><button type="button" id="load-azure-devops-repos" class="secondary">Load repositories</button></div><p class="notice">Enter the organisation (the part after <code>dev.azure.com/</code>), then load its repositories to pick a subset or paste <code>org/project/repo</code> paths below. The PAT needs the <code>Code (Read)</code> scope. Git cloning uses the PAT automatically.</p></div>
   </div>
   <div id="manual-repos-wrap" class="hidden">
     <label class="field" id="manual-repos-label">Manual repository list</label>
@@ -1050,6 +1097,11 @@ function updateRepoPickerCopy(){
     help.textContent='Group mode: leave all unchecked to include every project in the selected group. All-projects mode: select the projects you want, or use Select all.';
     if (manualLabel) manualLabel.textContent='Manual project list';
     if (manualHelp) manualHelp.textContent='One group/project path per line. Use this when a project is missing from group discovery.';
+  } else if (mode==='hosted' && platform==='azure-devops') {
+    label.textContent='Repositories to include';
+    help.textContent='Leave all unchecked to include every repository in the organisation (or project), or select the ones you want.';
+    if (manualLabel) manualLabel.textContent='Manual repository list';
+    if (manualHelp) manualHelp.textContent='One org/project/repo per line. Use this when a repository is missing from the organisation listing.';
   } else if (mode==='hosted' && platform==='bitbucket') {
     label.textContent='Repositories to include';
     help.textContent='Leave all unchecked to include every repository in the workspace, or select the ones you want.';
@@ -1092,6 +1144,7 @@ function choosePlatform(){
   document.querySelector('#github-fields').classList.toggle('hidden', platform!=='github');
   document.querySelector('#gitlab-fields').classList.toggle('hidden', platform!=='gitlab');
   document.querySelector('#bitbucket-fields').classList.toggle('hidden', platform!=='bitbucket');
+  document.querySelector('#azure-devops-fields').classList.toggle('hidden', platform!=='azure-devops');
   document.querySelector('#manual-repos-wrap').classList.toggle('hidden', mode!=='hosted' && mode!=='p4' && mode!=='plastic' && mode!=='svn');
   if (mode!=='hosted' && mode!=='p4' && mode!=='plastic' && mode!=='svn') document.querySelector('#repo-picker-wrap').classList.add('hidden');
   updateRepoPickerCopy();
@@ -1289,10 +1342,18 @@ async function loadHostedRepos(){
     bitbucket_email:document.querySelector('[name=bitbucket_email]')?.value||'',
     bitbucket_token_name:document.querySelector('[name=bitbucket_token_name]').value,
     bitbucket_email_name:document.querySelector('[name=bitbucket_email_name]').value,
+    azure_devops_token:document.querySelector('[name=azure_devops_token]')?.value||'',
+    azure_devops_token_name:document.querySelector('[name=azure_devops_token_name]').value,
+    azure_devops_host:document.querySelector('[name=azure_devops_host]')?.value||'',
+    azure_devops_api_version:document.querySelector('[name=azure_devops_api_version]')?.value||'',
+    azure_devops_project:document.querySelector('[name=azure_devops_project]')?.value||'',
   };
   if (platform==='github') {
     extra.github_org=document.querySelector('#github-org-select').value;
     if (!extra.github_org) return;
+  } else if (platform==='azure-devops') {
+    extra.azure_devops_org=document.querySelector('#azure-devops-org').value.trim();
+    if (!extra.azure_devops_org) { showFormError('Enter an Azure DevOps organisation first.'); return; }
   } else if (platform==='bitbucket') {
     extra.bitbucket_workspace=document.querySelector('#bitbucket-workspace').value.trim();
     if (!extra.bitbucket_workspace) { showFormError('Enter a Bitbucket workspace slug first.'); return; }
@@ -1304,7 +1365,7 @@ async function loadHostedRepos(){
   try {
     const payload=await postDiscover('/discover/repos', extra);
     rememberRepoChecks();
-    renderRepoPicker(payload.items, platform==='gitlab' ? 'No projects found in this group.' : (platform==='bitbucket' ? 'No repositories found in this workspace.' : 'No repositories found for this selection.'));
+    renderRepoPicker(payload.items, platform==='gitlab' ? 'No projects found in this group.' : (platform==='bitbucket' ? 'No repositories found in this workspace.' : (platform==='azure-devops' ? 'No repositories found in this organisation.' : 'No repositories found for this selection.')));
     noteFileSource(platform);
   } catch (error) {
     document.querySelector('#repo-picker-wrap').classList.add('hidden');
@@ -1397,6 +1458,15 @@ function validateForm(){
       if (!isResume && !hasOrg && !hasSelected && !hasManual && !hasAccessible) {
         errors.push(['github-org-select','Choose an organisation, load/select accessible repos, paste a manual list, or enable “Analyse every accessible repository”.']);
       }
+    } else if (data.hosted_platform==='azure-devops') {
+      const azToken=(document.querySelector('[name=azure_devops_token]')?.value||'').trim();
+      if (!azToken && !data.azure_devops_token_name.trim()) errors.push(['azure_devops_token','Paste an Azure DevOps token, or enter the token key from your file.']);
+      const hasOrg=!!data.azure_devops_org.trim();
+      const hasSelected=getSelectedRepos().length>0;
+      const hasManual=getManualRepos().length>0;
+      if (!isResume && !hasOrg && !hasSelected && !hasManual) {
+        errors.push(['azure-devops-org','Enter an organisation, or paste org/project/repo paths in the manual list.']);
+      }
     } else if (data.hosted_platform==='bitbucket') {
       const bbToken=(document.querySelector('[name=bitbucket_token]')?.value||'').trim();
       if (!bbToken && !data.bitbucket_token_name.trim()) errors.push(['bitbucket_token','Paste a Bitbucket token, or enter the token key from your file.']);
@@ -1451,6 +1521,11 @@ function readFormSettings(){
     bitbucket_workspace:data.get('bitbucket_workspace')||'',
     bitbucket_token_name:data.get('bitbucket_token_name')||'bitbucket_token',
     bitbucket_email_name:data.get('bitbucket_email_name')||'',
+    azure_devops_org:data.get('azure_devops_org')||'',
+    azure_devops_project:data.get('azure_devops_project')||'',
+    azure_devops_host:data.get('azure_devops_host')||'',
+    azure_devops_api_version:data.get('azure_devops_api_version')||'',
+    azure_devops_token_name:data.get('azure_devops_token_name')||'azure_devops_token',
     workers:data.get('workers')||'4',
     resume_run_dir:data.get('resume_run_dir')||'',
     llm_enabled:!!data.get('llm_enabled'),
@@ -1483,6 +1558,11 @@ function restoreFormSettings(settings){
   setValue('bitbucket_workspace', settings.bitbucket_workspace||'');
   setValue('bitbucket_token_name', settings.bitbucket_token_name||'bitbucket_token');
   setValue('bitbucket_email_name', settings.bitbucket_email_name!=null ? settings.bitbucket_email_name : 'bitbucket_email');
+  setValue('azure_devops_org', settings.azure_devops_org||'');
+  setValue('azure_devops_project', settings.azure_devops_project||'');
+  setValue('azure_devops_host', settings.azure_devops_host||'');
+  setValue('azure_devops_api_version', settings.azure_devops_api_version||'');
+  setValue('azure_devops_token_name', settings.azure_devops_token_name||'azure_devops_token');
   setValue('workers', settings.workers||'4');
   setValue('manual_repos', settings.manual_repos||'');
   document.querySelector('#llm-enabled').checked=!!settings.llm_enabled;
@@ -1535,7 +1615,7 @@ function toast(message, type, title){
   setTimeout(kill, type==='error' ? 7000 : 4500);
 }
 function tokenInField(platform){
-  const name = platform==='gitlab' ? 'gitlab_token' : (platform==='bitbucket' ? 'bitbucket_token' : 'github_token');
+  const name = platform==='gitlab' ? 'gitlab_token' : (platform==='bitbucket' ? 'bitbucket_token' : (platform==='azure-devops' ? 'azure_devops_token' : 'github_token'));
   return (document.querySelector('[name='+name+']')?.value||'').trim();
 }
 // Validate token format and provide real-time feedback to user
@@ -1594,6 +1674,7 @@ document.querySelector('#load-github-orgs').addEventListener('click', loadHosted
 document.querySelector('#load-github-accessible').addEventListener('click', loadAccessibleGithubRepos);
 document.querySelector('#load-gitlab-groups').addEventListener('click', loadHostedOrgs);
 document.querySelector('#load-bitbucket-repos').addEventListener('click', loadHostedRepos);
+document.querySelector('#load-azure-devops-repos').addEventListener('click', loadHostedRepos);
 document.querySelector('#load-gitlab-accessible').addEventListener('click', loadAccessibleGitlabProjects);
 document.querySelector('#github-org-select').addEventListener('change', loadHostedRepos);
 document.querySelector('#gitlab-group-select').addEventListener('change', loadHostedRepos);
@@ -1606,13 +1687,13 @@ document.querySelector('#reset-repo-search').addEventListener('click', ()=>{ doc
 document.querySelector('#refresh-resumable').addEventListener('click', loadResumableRuns);
 // Editing a token invalidates any orgs/repos loaded with the previous one.
 // Also provide real-time token format validation feedback.
-['github_token','gitlab_token','bitbucket_token'].forEach(function(n){
+['github_token','gitlab_token','bitbucket_token','azure_devops_token'].forEach(function(n){
   const el=document.querySelector('[name='+n+']');
   if(el) {
     el.addEventListener('input', resetDiscoveryResults);
     // Add token format validation feedback
     el.addEventListener('input', ()=>{
-      if (n === 'bitbucket_token') return;
+      if (n === 'bitbucket_token' || n === 'azure_devops_token') return;
       const platform = n === 'github_token' ? 'github' : 'gitlab';
       validateTokenFormat(platform);
     });
@@ -2223,6 +2304,9 @@ class Handler(BaseHTTPRequestHandler):
                                 "error": "Bitbucket has no organisation listing; "
                                 "enter a workspace slug and load its repositories."
                                 if platform == "bitbucket"
+                                else "Azure DevOps has no organisation listing; "
+                                "enter the organisation and load its repositories."
+                                if platform == "azure-devops"
                                 else "Unknown hosted platform."
                             }
                         ),
@@ -2298,6 +2382,26 @@ class Handler(BaseHTTPRequestHandler):
                         return
                     items = list_bitbucket_repos_for_workspace(
                         token, workspace, bb_email
+                    )
+                elif platform == "azure-devops":
+                    az_org = fields.get("azure_devops_org", [""])[0].strip()
+                    if not az_org:
+                        self.respond(
+                            HTTPStatus.BAD_REQUEST,
+                            "application/json",
+                            json.dumps({"error": "Enter an Azure DevOps organisation."}),
+                        )
+                        return
+                    az_api = normalize_azure_devops_api_version(
+                        fields.get("azure_devops_api_version", [""])[0]
+                    )
+                    items = list_azure_devops_repos_for_org(
+                        token,
+                        az_org,
+                        normalize_azure_devops_host(fields.get("azure_devops_host", [""])[0])
+                        or "dev.azure.com",
+                        fields.get("azure_devops_project", [""])[0].strip(),
+                        **({"api_version": az_api} if az_api else {}),
                     )
                 else:
                     self.respond(
@@ -2543,6 +2647,7 @@ class Handler(BaseHTTPRequestHandler):
             pasted_field = {
                 "github": "github_token",
                 "bitbucket": "bitbucket_token",
+                "azure-devops": "azure_devops_token",
             }.get(platform, "gitlab_token")
             pasted_token = fields.get(pasted_field, [""])[0].strip()
             if not pasted_token and not have_tokens_file:
@@ -2642,6 +2747,44 @@ class Handler(BaseHTTPRequestHandler):
                 # An empty key is passed through on purpose: it opts out of the
                 # CLI default so the token is sent as a Bearer (access tokens).
                 command.extend(["--bitbucket-email-name", email_name])
+            elif platform == "azure-devops":
+                az_org = fields.get("azure_devops_org", [""])[0].strip()
+                az_project = fields.get("azure_devops_project", [""])[0].strip()
+                token_name = (
+                    fields.get("azure_devops_token_name", [""])[0].strip()
+                    or "azure_devops_token"
+                )
+                try:
+                    az_host = normalize_azure_devops_host(fields.get("azure_devops_host", [""])[0])
+                    az_api = normalize_azure_devops_api_version(fields.get("azure_devops_api_version", [""])[0])
+                except ValueError as exc:
+                    self.respond(HTTPStatus.BAD_REQUEST, "text/plain", str(exc))
+                    return
+                if pasted_token:
+                    # By value, before anything is logged: a bare PAT has no shape redact_secrets() recognises.
+                    register_azure_devops_pat(pasted_token)
+                    env_overrides["EXTRACT_AZURE_DEVOPS_TOKEN"] = pasted_token
+                if not resume_run_dir:
+                    if selected_repos:
+                        for repo_name in selected_repos:
+                            command.extend(["--azure-devops-repo", repo_name])
+                    elif az_org:
+                        command.extend(["--azure-devops-org", az_org])
+                        if az_project:
+                            command.extend(["--azure-devops-project", az_project])
+                    else:
+                        self.respond(
+                            HTTPStatus.BAD_REQUEST,
+                            "text/plain",
+                            "Enter an Azure DevOps organisation or select/paste "
+                            "org/project/repo paths.",
+                        )
+                        return
+                command.extend(["--azure-devops-token-name", token_name])
+                if az_host:
+                    command.extend(["--azure-devops-host", az_host])
+                if az_api:
+                    command.extend(["--azure-devops-api-version", az_api])
             else:
                 self.respond(HTTPStatus.BAD_REQUEST, "text/plain", "Unknown hosted platform.")
                 return

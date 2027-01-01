@@ -74,6 +74,7 @@ from count_merged_prs import (
     http_post_json,
     paginate_github,
     paginate_gitlab,
+    validate_azure_devops_host,
     validate_host,
 )
 from github_app_auth import (
@@ -90,6 +91,18 @@ DEFAULT_GITLAB_TOKEN_NAME = "gitlab_token"
 DEFAULT_BITBUCKET_TOKEN_NAME = "bitbucket_token"
 DEFAULT_BITBUCKET_EMAIL_NAME = "bitbucket_email"
 BITBUCKET_API = "https://api.bitbucket.org/2.0"
+DEFAULT_AZURE_DEVOPS_TOKEN_NAME = "azure_devops_token"
+DEFAULT_AZURE_DEVOPS_HOST = "dev.azure.com"
+# 7.1 needs Azure DevOps Services or Azure DevOps Server 2022.1+; older servers need --azure-devops-api-version
+# (Server 2020 and 2019: 6.0 and 5.0).
+DEFAULT_AZURE_DEVOPS_API_VERSION = "7.1"
+AZURE_DEVOPS_API_VERSION = DEFAULT_AZURE_DEVOPS_API_VERSION
+AZURE_DEVOPS_API_VERSION_RE = re.compile(r"^\d{1,2}\.\d{1,2}(-preview(\.\d{1,2})?)?$")
+AZURE_DEVOPS_MAX_REPO_PAGES = 500
+AZURE_DEVOPS_MAX_PR_PAGES = 1000
+AZURE_DEVOPS_PR_PAGE_SIZE = 100
+# Any non-empty user name works with an Azure DevOps PAT; a fixed one keeps the clone URL redactable.
+AZURE_DEVOPS_CLONE_USER = "azure-devops"
 GITHUB_APP_TOKEN_KEY = "__github_app_installation_token__"
 DEFAULT_CLONE_TIMEOUT_SECONDS = 300
 DEFAULT_CLONE_RETRIES = 2
@@ -171,7 +184,7 @@ BOT_NAME_PATTERNS = [
     ]
 ]
 
-CLONE_CREDENTIAL_RE = re.compile(r"(https?://)(?:x-access-token|oauth2|x-token-auth):[^@/\s]+@", re.I)
+CLONE_CREDENTIAL_RE = re.compile(r"(https?://)(?:x-access-token|oauth2|x-token-auth|azure-devops):[^@/\s]+@", re.I)
 # Anything that can end up in a log line, a traceback or a support bundle goes through redact_secrets().
 URL_CREDENTIAL_RE = re.compile(r"(https?://)[^/\s:@'\"]+:[^@/\s'\"]+@", re.I)
 TOKEN_SHAPES_RE = re.compile(
@@ -179,12 +192,35 @@ TOKEN_SHAPES_RE = re.compile(
     r"|ATBB[A-Za-z0-9_\-]{20,}|ATATT[A-Za-z0-9_\-=]{20,}|sk-ant-[A-Za-z0-9_\-]{20,})"
 )
 AUTH_HEADER_RE = re.compile(r"((?:Authorization|PRIVATE-TOKEN)\s*[:=]\s*(?:(?:Bearer|Basic|token)\s+)?)\S+", re.I)
+# Secrets that have no recognisable shape (an Azure DevOps PAT, base64 of ":PAT") are registered at run start and
+# masked by value wherever they would appear.
+_KNOWN_SECRETS: set[str] = set()
+
+
+def register_secrets(*values: str) -> None:
+    for value in values:
+        if value and len(value) >= 8:
+            # also the URL-quoted form: git can echo a signed https URL that carries the secret percent-encoded
+            _KNOWN_SECRETS.update({value, urllib.parse.quote(value, safe=""), urllib.parse.quote(value)})
+
+
+def register_azure_devops_pat(token: str) -> None:
+    """The PAT, and the base64 forms that travel in the Basic header (``:PAT``; ``user:PAT`` for the clone URL)."""
+    token = (token or "").strip()
+    if not token:
+        return
+    register_secrets(
+        token,
+        *(base64.b64encode(f"{user}:{token}".encode("utf-8")).decode("ascii") for user in ("", AZURE_DEVOPS_CLONE_USER)),
+    )
 
 
 def redact_secrets(text: str) -> str:
     """Mask credentials in free text: user:secret@ in URLs, token-shaped strings, and auth headers."""
     if not text:
         return text
+    for secret in tuple(_KNOWN_SECRETS):  # UI handler threads may register while another thread logs
+        text = text.replace(secret, "***")
     text = URL_CREDENTIAL_RE.sub(r"\1***:***@", text)
     text = TOKEN_SHAPES_RE.sub("***", text)
     return AUTH_HEADER_RE.sub(r"\1***", text)
@@ -382,7 +418,7 @@ SKIP_WALK_DIRS = {
     "obj",
     "packages",
 }
-LOCAL_PLATFORM_ROOTS = frozenset({"github", "gitlab", "bitbucket", "local"})
+LOCAL_PLATFORM_ROOTS = frozenset({"github", "gitlab", "bitbucket", "azure-devops", "local"})
 LLM_SEMAPHORE = threading.BoundedSemaphore(3)
 LLM_SOURCE_EXTENSIONS = {
     ".py", ".js", ".jsx", ".ts", ".tsx", ".java", ".go", ".rs", ".rb", ".php",
@@ -574,7 +610,7 @@ class LLMConfig:
 
 @dataclass
 class RepoTarget:
-    platform: str  # github | gitlab | bitbucket | local
+    platform: str  # github | gitlab | bitbucket | azure-devops | local
     org: str
     full_name: str
     meta: dict[str, Any]
@@ -684,6 +720,11 @@ def log_runtime_diagnostics(log: logging.Logger, args: argparse.Namespace) -> No
         log.info("bitbucket_token_name=%s", args.bitbucket_token_name)
         log.info("bitbucket_workspace=%s", args.bitbucket_workspace or [])
         log.info("bitbucket_repo_count=%s", len(args.bitbucket_repo or []))
+        log.info("azure_devops_host=%s", args.azure_devops_host)
+        log.info("azure_devops_token_name=%s", args.azure_devops_token_name)
+        log.info("azure_devops_org=%s", args.azure_devops_org or [])
+        log.info("azure_devops_project=%s", args.azure_devops_project or [])
+        log.info("azure_devops_repo_count=%s", len(args.azure_devops_repo or []))
         log.info(
             "github_repo_count=%s gitlab_repo_count=%s",
             len(args.github_repo or []),
@@ -769,7 +810,7 @@ def target_subgroup(target: "RepoTarget") -> str:
     if target.platform == "gitlab" or target.vcs == "p4":
         # p4: full_name is "<depot>/<dir>/…/<name>"; the middle keeps two projects that end in the same name apart.
         return "/".join(target.full_name.strip("/").split("/")[1:-1])
-    if target.platform == "bitbucket":
+    if target.platform in ("bitbucket", "azure-devops"):
         project = (target.meta or {}).get("project")
         if isinstance(project, dict):
             return str(project.get("name") or project.get("key") or "")
@@ -1281,6 +1322,207 @@ def fetch_bitbucket_merged_prs(
     return prs
 
 
+# ── Azure DevOps (Services and Server) ─────────────────────────────────────
+#
+# A PAT goes over HTTP Basic with an empty user name (``base64(":" + PAT)``). The collection URL is
+# ``https://{host}/{org}``; an org-level repository listing spans every project. Azure DevOps Server (on-prem)
+# keeps its collection in the host path (``server.corp/tfs/DefaultCollection``): then the URLs are
+# ``{scheme}://{host}/{collection}/{project}/...`` and the "org" is only a label in full_name. There is no language
+# or contributor API (SCC and git authors come from the clone, as on Bitbucket) and the PR list carries no file or
+# review data, so PR tiers stay blank. full_name is ``org/project/repo``. Throttling (429/503 with Retry-After)
+# is handled by count_merged_prs.http_get_json, shared with GitHub and GitLab.
+
+
+def validate_azure_devops_api_version(value: str, *, name: str = "--azure-devops-api-version") -> str:
+    value = (value or "").strip()
+    if not AZURE_DEVOPS_API_VERSION_RE.match(value):
+        raise ValueError(f"invalid {name} {value!r}: expected e.g. 7.1 or 6.0")
+    return value
+
+
+def azure_devops_headers(token: str) -> dict[str, str]:
+    raw = base64.b64encode(f":{token}".encode("utf-8")).decode("ascii")
+    return {
+        "Authorization": f"Basic {raw}",
+        "Accept": "application/json",
+        "User-Agent": "extract-org-raw-data",
+        # Azure DevOps Server answers a bad PAT with a 203/302 to a sign-in page unless told to send a 401.
+        "X-TFS-FedAuthRedirect": "Suppress",
+    }
+
+
+def azure_devops_split_host(host: str) -> tuple[str, str, str]:
+    """(scheme, host[:port], collection path without a leading or trailing slash) of an --azure-devops-host value."""
+    host = (host or DEFAULT_AZURE_DEVOPS_HOST).strip().rstrip("/")
+    scheme = "http" if host.lower().startswith("http://") else "https"
+    bare = re.sub(r"^https?://", "", host, flags=re.I)
+    authority, _, path = bare.partition("/")
+    return scheme, authority, path.strip("/")
+
+
+def azure_devops_collection_label(host: str) -> str:
+    """The collection name when the host carries one (the last path segment), else blank."""
+    path = azure_devops_split_host(host)[2]
+    return path.rsplit("/", 1)[-1]
+
+
+def _azure_devops_path(host: str, org: str, *more: str) -> str:
+    """``[collection/]``-prefixed URL path. With a collection in the host the org is only a label."""
+    _scheme, _authority, collection = azure_devops_split_host(host)
+    parts = [collection] if collection else [urllib.parse.quote(org.strip("/"), safe="")]
+    parts += [urllib.parse.quote(p.strip("/"), safe="") for p in more if p]
+    return "/".join(p for p in parts if p)
+
+
+def azure_devops_base(host: str, org: str, project: str = "") -> str:
+    """Collection (or project) URL. ``host`` may carry http:// and a collection path for Azure DevOps Server."""
+    scheme, authority, _collection = azure_devops_split_host(host)
+    return f"{scheme}://{authority}/{_azure_devops_path(host, org, project)}"
+
+
+def _azure_devops_header(hdrs: dict[str, str], name: str) -> str:
+    lowered = name.lower()
+    for key, value in (hdrs or {}).items():
+        if key.lower() == lowered:
+            return str(value)
+    return ""
+
+
+def azure_devops_get_json(url: str, token: str) -> tuple[Any, dict[str, str]]:
+    """GET with the PAT. An HTML sign-in page (a bad, expired or under-scoped PAT answers 203/302 to one) is a clear
+    authentication error, not a JSON parse failure."""
+    try:
+        return http_get_json(url, azure_devops_headers(token))
+    except ValueError as exc:  # json.JSONDecodeError and UnicodeDecodeError
+        raise RuntimeError(
+            "Azure DevOps authentication failed (401): Azure DevOps returned a sign-in page, not JSON: "
+            "PAT invalid, expired or lacking Code (Read)"
+        ) from exc
+
+
+def azure_devops_repo_full_name(org: str, repo: dict[str, Any]) -> str:
+    project = (repo.get("project") or {}).get("name") or ""
+    return f"{org}/{project}/{repo.get('name') or ''}"
+
+
+def list_azure_devops_repo_objects(
+    token: str,
+    org: str,
+    host: str = DEFAULT_AZURE_DEVOPS_HOST,
+    project: str = "",
+    *,
+    max_pages: int = AZURE_DEVOPS_MAX_REPO_PAGES,
+    api_version: str = AZURE_DEVOPS_API_VERSION,
+) -> list[dict[str, Any]]:
+    """Every enabled repository of the org (or one project), following ``x-ms-continuationtoken``."""
+    url = f"{azure_devops_base(host, org, project)}/_apis/git/repositories"
+    repos: list[dict[str, Any]] = []
+    continuation = ""
+    complete = False
+    for _ in range(max_pages):
+        page_url = f"{url}?api-version={api_version}"
+        if continuation:
+            page_url += f"&continuationToken={urllib.parse.quote(continuation, safe='')}"
+        data, hdrs = azure_devops_get_json(page_url, token)
+        if isinstance(data, dict):
+            repos.extend(r for r in (data.get("value") or []) if isinstance(r, dict))
+        continuation = _azure_devops_header(hdrs, "x-ms-continuationtoken")
+        if not continuation:
+            complete = True
+            break
+    if not complete:
+        # A silently short repository list would make the delivery look complete: stop instead.
+        raise RuntimeError(
+            f"Azure DevOps repository listing for {org!r} still had more pages after {max_pages}; "
+            "refusing to continue with a truncated list"
+        )
+    repos = [r for r in repos if r.get("name") and not r.get("isDisabled")]
+    if not repos:
+        scope = f"{org}/{project}" if project else org
+        raise RuntimeError(
+            f"No Azure DevOps repositories found for {scope!r} "
+            "(check the organisation, project and that the PAT has Code (Read))"
+        )
+    for repo in repos:
+        repo["full_name"] = azure_devops_repo_full_name(org, repo)
+    return repos
+
+
+def fetch_azure_devops_repo(
+    token: str,
+    org: str,
+    project: str,
+    repo: str,
+    host: str = DEFAULT_AZURE_DEVOPS_HOST,
+    *,
+    api_version: str = AZURE_DEVOPS_API_VERSION,
+) -> dict[str, Any]:
+    url = (
+        f"{azure_devops_base(host, org, project)}/_apis/git/repositories/"
+        f"{urllib.parse.quote(repo, safe='')}?api-version={api_version}"
+    )
+    data, _ = azure_devops_get_json(url, token)
+    if not isinstance(data, dict) or not data.get("name"):
+        raise RuntimeError(f"Azure DevOps repository not found: {org}/{project}/{repo}")
+    if data.get("isDisabled"):
+        raise RuntimeError(f"Azure DevOps repository is disabled: {org}/{project}/{repo}")
+    data["full_name"] = azure_devops_repo_full_name(org, data)
+    return data
+
+
+def azure_devops_default_branch(meta: dict[str, Any]) -> str:
+    """``refs/heads/main`` -> ``main``; blank for an empty repository (it has no defaultBranch yet)."""
+    ref = str(meta.get("defaultBranch") or "")
+    return ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else ref
+
+
+def fetch_azure_devops_merged_prs(
+    token: str,
+    org: str,
+    project: str,
+    repo_id: str,
+    host: str = DEFAULT_AZURE_DEVOPS_HOST,
+    *,
+    max_pages: int = AZURE_DEVOPS_MAX_PR_PAGES,
+    api_version: str = AZURE_DEVOPS_API_VERSION,
+) -> list[dict[str, Any]]:
+    """Completed (merged) PRs only: abandoned and active ones are excluded. Paged with $top/$skip, deduplicated by
+    pullRequestId (a PR completed while paging shifts the window and would repeat). Hitting ``max_pages`` raises:
+    the count is never truncated silently."""
+    url = (
+        f"{azure_devops_base(host, org, project)}/_apis/git/repositories/"
+        f"{urllib.parse.quote(repo_id, safe='')}/pullrequests"
+    )
+    by_id: dict[Any, dict[str, Any]] = {}
+    skip = 0
+    complete = False
+    for _ in range(max_pages):
+        data, _hdrs = azure_devops_get_json(
+            f"{url}?searchCriteria.status=completed&$top={AZURE_DEVOPS_PR_PAGE_SIZE}&$skip={skip}"
+            f"&api-version={api_version}",
+            token,
+        )
+        page = [p for p in ((data or {}).get("value") or []) if isinstance(p, dict)] if isinstance(data, dict) else []
+        for item in page:
+            by_id.setdefault(item.get("pullRequestId", item.get("id", id(item))), item)
+        if len(page) < AZURE_DEVOPS_PR_PAGE_SIZE:
+            complete = True
+            break
+        skip += AZURE_DEVOPS_PR_PAGE_SIZE
+    if not complete:
+        raise RuntimeError(
+            f"Azure DevOps merged-PR listing for {org}/{project}/{repo_id} still had more pages after "
+            f"{max_pages}; refusing to report a truncated PR count"
+        )
+    prs = [p for p in by_id.values() if str(p.get("status") or "completed").lower() == "completed"]
+    for pr in prs:
+        pr.setdefault("id", pr.get("pullRequestId"))
+        author = pr.get("createdBy") or {}
+        login = author.get("uniqueName") or author.get("displayName") or ""
+        pr["author_is_bot"] = is_bot_login(login)
+    return prs
+
+
 # ── git / scc ───────────────────────────────────────────────────────────────
 
 
@@ -1529,6 +1771,21 @@ def gitlab_clone_url(full_name: str, token: str, host: str) -> str:
 
 def bitbucket_clone_url(full_name: str, token: str) -> str:
     return f"https://x-token-auth:{token}@bitbucket.org/{full_name}.git"
+
+
+def azure_devops_remote_url(full_name: str, host: str = DEFAULT_AZURE_DEVOPS_HOST, auth: str = "") -> str:
+    """https://[auth@]{host}/[{collection}/]{org}/{project}/_git/{repo}; names are URL-encoded (project/repo may hold
+    spaces). With a collection in the host (Azure DevOps Server) the org segment is left out."""
+    org, project, repo = (urllib.parse.quote(p, safe="") for p in full_name.strip("/").split("/", 2))
+    scheme, authority, collection = azure_devops_split_host(host)
+    lead = collection or org
+    return f"{scheme}://{auth}{authority}/{lead}/{project}/_git/{repo}"
+
+
+def azure_devops_clone_url(full_name: str, token: str, host: str = DEFAULT_AZURE_DEVOPS_HOST) -> str:
+    """Clone URL with the PAT as the password."""
+    auth = f"{AZURE_DEVOPS_CLONE_USER}:{urllib.parse.quote(token, safe='')}@"
+    return azure_devops_remote_url(full_name, host, auth)
 
 
 def client_branch_for(repo: Path) -> str:
@@ -2881,6 +3138,20 @@ def list_bitbucket_repos_for_workspace(
     ]
 
 
+def list_azure_devops_repos_for_org(
+    token: str,
+    org: str,
+    host: str = DEFAULT_AZURE_DEVOPS_HOST,
+    project: str = "",
+    *,
+    api_version: str = AZURE_DEVOPS_API_VERSION,
+) -> list[dict[str, str]]:
+    return [
+        {"id": str(repo["full_name"]), "name": str(repo["full_name"]), "archived": False}
+        for repo in list_azure_devops_repo_objects(token, org, host, project, api_version=api_version)
+    ]
+
+
 def filter_local_targets(
     targets: list[RepoTarget], selectors: list[str]
 ) -> list[RepoTarget]:
@@ -2937,12 +3208,21 @@ def empty_summary_row(org: str, repo: str, subgroup: str = "") -> dict[str, Any]
     return row
 
 
-def _id_platform_host(target: "RepoTarget", github_host: str, gitlab_host: str) -> tuple[str, str]:
+def _id_platform_host(
+    target: "RepoTarget", github_host: str, gitlab_host: str, azure_devops_host: str = DEFAULT_AZURE_DEVOPS_HOST
+) -> tuple[str, str]:
     """(platform, bare host) from the run's own settings; blank for local/offline and non-git targets. Never guessed."""
-    if target.vcs != "git" or target.platform not in ("github", "gitlab", "bitbucket"):
+    if target.vcs != "git" or target.platform not in ("github", "gitlab", "bitbucket", "azure-devops"):
         return "", ""
-    host = {"github": github_host, "gitlab": gitlab_host, "bitbucket": "bitbucket.org"}[target.platform]
+    host = {
+        "github": github_host,
+        "gitlab": gitlab_host,
+        "bitbucket": "bitbucket.org",
+        "azure-devops": azure_devops_host,
+    }[target.platform]
     host = re.sub(r"^https?://", "", (host or "").strip()).rstrip("/").lower()
+    if target.platform == "azure-devops":
+        host = host.split("/", 1)[0]  # the collection path is part of the source path, not of the host
     return target.platform, host
 
 
@@ -3121,6 +3401,9 @@ def process_repo(
     github_token_fn: Callable[[], str] | None,
     bitbucket_token_name: str = DEFAULT_BITBUCKET_TOKEN_NAME,
     bitbucket_email_name: str = DEFAULT_BITBUCKET_EMAIL_NAME,
+    azure_devops_token_name: str = DEFAULT_AZURE_DEVOPS_TOKEN_NAME,
+    azure_devops_host: str = DEFAULT_AZURE_DEVOPS_HOST,
+    azure_devops_api_version: str = AZURE_DEVOPS_API_VERSION,
     llm_config: LLMConfig | None,
     run_dir: Path,
     clones_dir: Path,
@@ -3242,6 +3525,26 @@ def process_repo(
             pr_tiers = pr_tier_metrics("bitbucket", prs)
 
             clone_url = bitbucket_clone_url(target.full_name, token)
+        elif target.platform == "azure-devops":
+            token = tokens[azure_devops_token_name]
+            az_org, az_project, az_repo = target.full_name.split("/", 2)
+            # The repository API has no creation date, language or contributor data: languages come from SCC and
+            # authors from git below. The PR list carries no file or review data, so PR tiers stay blank.
+            row["repo_created_at"] = ""
+            row["primary_language"] = ""
+            if meta.get("size") is not None:
+                row["size_kb"] = int(meta["size"] / 1024)
+            row["default_branch"] = azure_devops_default_branch(meta)
+
+            prs = fetch_azure_devops_merged_prs(
+                token, az_org, az_project, str(meta.get("id") or az_repo), azure_devops_host,
+                api_version=azure_devops_api_version,
+            )
+            write_json(api_dir / "merged_prs.json", prs)
+            row["merged_prs"] = len(prs)
+            pr_tiers = pr_tier_metrics("azure-devops", prs)
+
+            clone_url = azure_devops_clone_url(target.full_name, token, azure_devops_host)
         else:
             if is_p4:
                 p4_scope = str((target.meta.get("p4") or {}).get("depot_path") or "")
@@ -3291,10 +3594,17 @@ def process_repo(
 
         # Repo identity: from the untouched clone, before any checkout/branch selection and before redaction.
         # The remote is built from host + full_name, never from the tokenised clone URL.
-        id_platform, id_host = _id_platform_host(target, github_host, gitlab_host)
+        id_platform, id_host = _id_platform_host(target, github_host, gitlab_host, azure_devops_host)
+        id_collection = azure_devops_split_host(azure_devops_host)[2] if id_platform == "azure-devops" else ""
         ids = repo_id.compute(
             str(clone_path) if target.vcs == "git" else None,
-            remote=f"{id_host}/{target.full_name}" if id_host else None,
+            remote=(
+                f"https://{id_host}/{id_collection + '/' if id_collection else ''}{target.full_name}"
+                if id_platform == "azure-devops"
+                else f"{id_host}/{target.full_name}"
+            )
+            if id_host
+            else None,
             host=id_host or None,
             default_branch=row["default_branch"] if row["default_branch"] != "not_collected_offline" else None,
             vcs=target.vcs,
@@ -3531,10 +3841,13 @@ def process_repo(
                 git_stats["human_authors"] + git_stats["bot_authors"]
             )
 
-        if target.platform == "bitbucket":
+        if target.platform in ("bitbucket", "azure-devops"):
             row["contributor_count"] = (
                 git_stats["human_authors"] + git_stats["bot_authors"]
             )
+        if target.platform == "azure-devops":
+            # No language API: derive both language columns from SCC code LOC (the local-target path does the same).
+            row["primary_language"], row["languages_breakdown"] = scc_languages_breakdown(scc)
 
         row["project_name"] = org
         row["total_files"] = count_total_files(clone_path)
@@ -3728,6 +4041,25 @@ def load_targets_from_repos_json(path: Path) -> list[RepoTarget] | None:
             )
         )
     return targets or None
+
+
+def restore_azure_devops_settings(
+    args: argparse.Namespace, targets: list[RepoTarget], *, host_given: bool, api_given: bool
+) -> None:
+    """A resumed Azure DevOps run talks to the host (and api-version) it started with, which repos.json holds in each
+    target's meta. A flag given on the command line still wins. The saved values are validated again: repos.json is
+    a file on disk, and the PAT goes to whatever host it names."""
+    saved = next((t.meta for t in targets if t.platform == "azure-devops" and t.meta.get("azure_devops_host")), None)
+    if not saved:
+        return
+    if not host_given:
+        args.azure_devops_host = validate_azure_devops_host(
+            str(saved["azure_devops_host"]), name="saved azure_devops_host"
+        )
+    if not api_given and saved.get("azure_devops_api_version"):
+        args.azure_devops_api_version = validate_azure_devops_api_version(
+            str(saved["azure_devops_api_version"]), name="saved azure_devops_api_version"
+        )
 
 
 def filter_targets_for_resume(
@@ -3984,11 +4316,54 @@ def build_targets(
                     )
                 )
 
+    az_orgs = getattr(args, "azure_devops_org", None) or []
+    az_repos = getattr(args, "azure_devops_repo", None) or []
+    az_projects = getattr(args, "azure_devops_project", None) or []
+    if az_orgs or az_repos:
+        az_token_name = getattr(args, "azure_devops_token_name", DEFAULT_AZURE_DEVOPS_TOKEN_NAME)
+        if az_token_name not in tokens:
+            raise SystemExit(f"Missing {az_token_name!r} in tokens file")
+        az_token = tokens[az_token_name]
+        az_host = getattr(args, "azure_devops_host", None) or DEFAULT_AZURE_DEVOPS_HOST
+        az_api = getattr(args, "azure_devops_api_version", None) or AZURE_DEVOPS_API_VERSION
+        # Host and api-version go into repos.json with the target, so --resume keeps talking to the same server.
+        az_settings = {"azure_devops_host": az_host, "azure_devops_api_version": az_api}
+        for org in az_orgs:
+            org_targets = [
+                RepoTarget(
+                    platform="azure-devops", org=org, full_name=str(meta["full_name"]), meta={**meta, **az_settings}
+                )
+                for project in (az_projects or [""])
+                for meta in list_azure_devops_repo_objects(az_token, org, az_host, project, api_version=az_api)
+            ]
+            if az_repos:
+                org_targets = filter_local_targets(org_targets, az_repos)
+            targets.extend(org_targets)
+        if az_repos and not az_orgs:
+            for full_name in az_repos:
+                parts = [p for p in full_name.strip("/").split("/") if p]
+                if len(parts) != 3:
+                    raise SystemExit(
+                        f"--azure-devops-repo expects org/project/repo, got {full_name!r}"
+                    )
+                meta = fetch_azure_devops_repo(
+                    az_token, parts[0], parts[1], parts[2], az_host, api_version=az_api
+                )
+                targets.append(
+                    RepoTarget(
+                        platform="azure-devops",
+                        org=parts[0],
+                        full_name=str(meta["full_name"]),
+                        meta={**meta, **az_settings},
+                    )
+                )
+
     if not targets:
         raise SystemExit(
             "Provide --github-org / --github-repo / --github-accessible / "
             "--gitlab-group / --gitlab-repo / --gitlab-accessible / "
-            "--bitbucket-workspace / --bitbucket-repo"
+            "--bitbucket-workspace / --bitbucket-repo / "
+            "--azure-devops-org / --azure-devops-repo"
         )
     # De-duplicate by platform + full_name while preserving order.
     seen: set[tuple[str, str]] = set()
@@ -4146,6 +4521,25 @@ def main() -> int:
     parser.add_argument("--github-host", default=os.environ.get("GITHUB_HOST", "github.com"))
     parser.add_argument("--gitlab-host", default=os.environ.get("GITLAB_HOST", "gitlab.com"))
     parser.add_argument(
+        "--azure-devops-host",
+        default=None,
+        help=(
+            f"Azure DevOps host (default: $AZURE_DEVOPS_HOST or {DEFAULT_AZURE_DEVOPS_HOST}); set it for Azure DevOps "
+            "Server / on-prem: host[:port][/collection], e.g. server.corp/tfs/DefaultCollection. Without a path the "
+            "collection URL is https://<host>/<org>; with one, the path is the collection and --azure-devops-org is "
+            "only a label (use the collection name). A resumed run reuses the host saved in repos.json"
+        ),
+    )
+    parser.add_argument(
+        "--azure-devops-api-version",
+        default=None,
+        help=(
+            f"Azure DevOps REST api-version (default: $AZURE_DEVOPS_API_VERSION or {DEFAULT_AZURE_DEVOPS_API_VERSION}). "
+            "7.1 needs Azure DevOps Services or Azure DevOps Server 2022.1+; older servers need e.g. 6.0 "
+            "(Server 2020) or 5.0 (Server 2019)"
+        ),
+    )
+    parser.add_argument(
         "--github-token-name",
         default=DEFAULT_GITHUB_TOKEN_NAME,
         help=f"Key in tokens file for GitHub PAT mode (default: {DEFAULT_GITHUB_TOKEN_NAME})",
@@ -4168,6 +4562,11 @@ def main() -> int:
             f"(default: {DEFAULT_BITBUCKET_EMAIL_NAME}); pass an empty string to send "
             "the token as a Bearer (workspace/repository access tokens)"
         ),
+    )
+    parser.add_argument(
+        "--azure-devops-token-name",
+        default=DEFAULT_AZURE_DEVOPS_TOKEN_NAME,
+        help=f"Key in tokens file for the Azure DevOps PAT (default: {DEFAULT_AZURE_DEVOPS_TOKEN_NAME})",
     )
     parser.add_argument(
         "--github-app",
@@ -4373,6 +4772,27 @@ def main() -> int:
             "With --bitbucket-workspace: include only matching names or paths"
         ),
     )
+    parser.add_argument(
+        "--azure-devops-org",
+        action="append",
+        default=[],
+        help="Azure DevOps organisation (repeatable): every repository across all its projects",
+    )
+    parser.add_argument(
+        "--azure-devops-project",
+        action="append",
+        default=[],
+        help="With --azure-devops-org: restrict to this project (repeatable)",
+    )
+    parser.add_argument(
+        "--azure-devops-repo",
+        action="append",
+        default=[],
+        help=(
+            "Azure DevOps repository (org/project/repo). Alone: analyse these repositories. "
+            "With --azure-devops-org: include only matching names or paths"
+        ),
+    )
     args = parser.parse_args()
 
     if args.ui:
@@ -4384,6 +4804,14 @@ def main() -> int:
     try:
         args.github_host = validate_host(args.github_host, name="--github-host")
         args.gitlab_host = validate_host(args.gitlab_host, name="--gitlab-host", allow_scheme=True)
+        az_host_given = args.azure_devops_host is not None
+        az_api_given = args.azure_devops_api_version is not None
+        args.azure_devops_host = validate_azure_devops_host(
+            args.azure_devops_host or os.environ.get("AZURE_DEVOPS_HOST", "") or DEFAULT_AZURE_DEVOPS_HOST
+        )
+        args.azure_devops_api_version = validate_azure_devops_api_version(
+            args.azure_devops_api_version or os.environ.get("AZURE_DEVOPS_API_VERSION", "") or AZURE_DEVOPS_API_VERSION
+        )
     except ValueError as exc:
         raise SystemExit(str(exc))
 
@@ -4405,6 +4833,10 @@ def main() -> int:
         if not resume_dir.is_dir():
             raise SystemExit(f"--resume directory not found: {resume_dir}")
         resumed_targets = load_targets_from_repos_json(resume_dir / "repos.json")
+        try:
+            restore_azure_devops_settings(args, resumed_targets or [], host_given=az_host_given, api_given=az_api_given)
+        except ValueError as exc:
+            raise SystemExit(f"--resume: {exc}")
         if resumed_targets and all(t.platform == "local" for t in resumed_targets):
             if any(t.vcs == "git" for t in resumed_targets):
                 raise SystemExit("--resume: this run analysed local git clones, which is no longer supported")
@@ -4455,7 +4887,7 @@ def main() -> int:
     if args.local_repos_dir and not args.hg:
         raise SystemExit(
             "--local-repos-dir is only supported with --hg: analysing local git clones (offline mode) was removed. "
-            "Use a GitHub, GitLab or Bitbucket target."
+            "Use a GitHub, GitLab, Bitbucket or Azure DevOps target."
         )
     if args.hg and not args.local_repos_dir and resumed_targets is None:
         raise SystemExit("--hg requires --local-repos-dir")
@@ -4468,9 +4900,11 @@ def main() -> int:
         or args.gitlab_accessible
         or args.bitbucket_workspace
         or args.bitbucket_repo
+        or args.azure_devops_org
+        or args.azure_devops_repo
     ):
         raise SystemExit(
-            "--offline cannot be combined with GitHub, GitLab or Bitbucket targets"
+            "--offline cannot be combined with GitHub, GitLab, Bitbucket or Azure DevOps targets"
         )
     if args.llm and not os.environ.get("OPENAI_API_KEY", "").strip():
         raise SystemExit(
@@ -4486,6 +4920,7 @@ def main() -> int:
     ui_gitlab_token = os.environ.get("EXTRACT_GITLAB_TOKEN", "").strip()
     ui_bitbucket_token = os.environ.get("EXTRACT_BITBUCKET_TOKEN", "").strip()
     ui_bitbucket_email = os.environ.get("EXTRACT_BITBUCKET_EMAIL", "").strip()
+    ui_azure_devops_token = os.environ.get("EXTRACT_AZURE_DEVOPS_TOKEN", "").strip()
     # Offline mode analyses local clones only and never uses API tokens.
     # Skip loading so a Docker bind-mount directory at the default path
     # (created when the host tokens file was missing) cannot abort the run.
@@ -4504,7 +4939,7 @@ def main() -> int:
         elif (
             not args.list_installations
             and not args.github_app
-            and not (ui_github_token or ui_gitlab_token or ui_bitbucket_token)
+            and not (ui_github_token or ui_gitlab_token or ui_bitbucket_token or ui_azure_devops_token)
         ):
             raise SystemExit(f"Tokens file not found: {args.tokens_file}")
         # A UI-pasted token overrides / creates the matching key so the rest of
@@ -4520,6 +4955,10 @@ def main() -> int:
             # pair it with an email left over in the tokens file.
             if args.bitbucket_email_name:
                 tokens[args.bitbucket_email_name] = ui_bitbucket_email
+        if ui_azure_devops_token:
+            tokens[args.azure_devops_token_name] = ui_azure_devops_token
+        # By value: a bare PAT or its base64 form has no shape redact_secrets() could recognise.
+        register_azure_devops_pat(tokens.get(args.azure_devops_token_name, ""))
 
     if args.list_installations:
         return cmd_list_installations(args, tokens)
@@ -4599,6 +5038,8 @@ def main() -> int:
             label = args.gitlab_group[0]
         elif args.bitbucket_workspace:
             label = args.bitbucket_workspace[0]
+        elif args.azure_devops_org:
+            label = args.azure_devops_org[0]
         elif args.github_accessible:
             label = "github-accessible"
         elif args.gitlab_accessible:
@@ -4609,6 +5050,8 @@ def main() -> int:
             label = args.gitlab_repo[0].replace("/", "_")
         elif args.bitbucket_repo:
             label = args.bitbucket_repo[0].replace("/", "_")
+        elif args.azure_devops_repo:
+            label = args.azure_devops_repo[0].replace("/", "_")
         else:
             label = "repos"
         run_dir = args.output_dir / f"raw-extract-{safe_name(label)}-{stamp}"
@@ -4702,6 +5145,9 @@ def main() -> int:
             gitlab_token_name=args.gitlab_token_name,
             bitbucket_token_name=args.bitbucket_token_name,
             bitbucket_email_name=args.bitbucket_email_name,
+            azure_devops_token_name=args.azure_devops_token_name,
+            azure_devops_host=args.azure_devops_host,
+            azure_devops_api_version=args.azure_devops_api_version,
             github_token_fn=github_token_fn,
             llm_config=llm_config,
             run_dir=run_dir,

@@ -1,16 +1,24 @@
 #!/usr/bin/env python3
-"""Clone all GitHub/GitLab/Bitbucket repos locally, then offline analysis can run without API calls."""
+"""Clone all GitHub/GitLab/Bitbucket/Azure DevOps repos locally, then offline analysis can run without API calls."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
 
+from count_merged_prs import validate_azure_devops_host
 from extract_org_raw_data import (
+    AZURE_DEVOPS_API_VERSION,
+    DEFAULT_AZURE_DEVOPS_HOST,
+    DEFAULT_AZURE_DEVOPS_TOKEN_NAME,
+    azure_devops_clone_url,
+    azure_devops_remote_url,
+    list_azure_devops_repo_objects,
     DEFAULT_BITBUCKET_EMAIL_NAME,
     DEFAULT_BITBUCKET_TOKEN_NAME,
     bitbucket_clone_url,
@@ -23,7 +31,10 @@ from extract_org_raw_data import (
     list_gitlab_groups_for_token,
     list_gitlab_project_objects,
     parse_tokens_file,
+    redact_secrets,
+    register_azure_devops_pat,
     safe_name,
+    validate_azure_devops_api_version,
 )
 
 CODING = Path(__file__).resolve().parent
@@ -31,7 +42,15 @@ DEFAULT_REPOS_ROOT = CODING / "repos"
 
 
 def log(msg: str) -> None:
-    print(msg, flush=True)
+    print(redact_secrets(msg), flush=True)
+
+
+def ensure_inside(dest: Path, root: Path) -> Path:
+    """``dest`` resolved must sit strictly inside ``root``: clone_repo deletes ``dest`` before it clones."""
+    resolved, base = dest.resolve(), root.resolve()
+    if resolved == base or base not in resolved.parents:
+        raise ValueError(f"refusing clone destination outside {base}: {dest}")
+    return resolved
 
 
 def is_cloned(dest: Path) -> bool:
@@ -187,6 +206,62 @@ def clone_bitbucket_workspace(
     return stats
 
 
+def clone_azure_devops_org(
+    token: str,
+    org: str,
+    dest_root: Path,
+    *,
+    host: str = DEFAULT_AZURE_DEVOPS_HOST,
+    skip_existing: bool = True,
+    api_version: str = AZURE_DEVOPS_API_VERSION,
+) -> dict[str, int]:
+    host = validate_azure_devops_host(host)
+    register_azure_devops_pat(token)
+    org_dir = dest_root / "azure-devops" / safe_name(org)
+    org_dir.mkdir(parents=True, exist_ok=True)
+    stats = {"listed": 0, "cloned": 0, "skipped": 0, "failed": 0}
+
+    try:
+        repos = list_repos_with_retry(list_azure_devops_repo_objects, token, org, host, api_version=api_version)
+    except RuntimeError as exc:
+        if "No Azure DevOps repositories found" in str(exc):
+            log(f"[azure-devops] {org}: 0 repos (skipping)")
+            return stats
+        raise
+    stats["listed"] = len(repos)
+    log(f"[azure-devops] {org}: {len(repos)} repos")
+
+    for meta in repos:
+        full_name = str(meta["full_name"])
+        dest = org_dir / safe_name(full_name.split("/", 1)[-1].replace("/", "__"))
+        try:
+            ensure_inside(dest, org_dir)
+            if skip_existing and is_cloned(dest):
+                stats["skipped"] += 1
+                continue
+            log(f"  cloning {full_name}")
+            clone_repo(azure_devops_clone_url(full_name, token, host), dest)
+            # Keep the PAT out of .git/config of the retained clone; a clone that still holds it is deleted.
+            scrub = subprocess.run(
+                [
+                    "git", "-C", str(dest), "remote", "set-url", "origin",
+                    azure_devops_remote_url(full_name, host),
+                ],
+                capture_output=True,
+                check=False,
+            )
+            if scrub.returncode != 0:
+                log(f"  WARNING {full_name}: could not remove the PAT from .git/config; deleting the clone")
+                shutil.rmtree(dest, ignore_errors=True)
+                raise RuntimeError("could not scrub the PAT from the clone's remote URL")
+            stats["cloned"] += 1
+        except Exception as exc:
+            stats["failed"] += 1
+            log(f"  FAIL {full_name}: {exc}")
+        time.sleep(2)
+    return stats
+
+
 def top_level_gitlab_groups(groups: list[dict[str, str]]) -> list[str]:
     ids = [g["id"] for g in groups]
     top = []
@@ -213,11 +288,33 @@ def main() -> int:
         default=[],
         help="Bitbucket Cloud workspace slug (repeatable; also read from targets file)",
     )
+    parser.add_argument("--azure-devops-token-name", default=DEFAULT_AZURE_DEVOPS_TOKEN_NAME)
+    parser.add_argument(
+        "--azure-devops-host",
+        default=DEFAULT_AZURE_DEVOPS_HOST,
+        help="host[:port][/collection]; same rules as extract_org_raw_data.py --azure-devops-host",
+    )
+    parser.add_argument(
+        "--azure-devops-api-version",
+        default=AZURE_DEVOPS_API_VERSION,
+        help="REST api-version (7.1 needs Azure DevOps Services or Server 2022.1+; older servers e.g. 6.0)",
+    )
+    parser.add_argument(
+        "--azure-devops-org",
+        action="append",
+        default=[],
+        help="Azure DevOps organisation (repeatable; also read from targets file)",
+    )
     parser.add_argument("--github-host", default="github.com")
     parser.add_argument("--gitlab-host", default="gitlab.com")
     parser.add_argument("--targets-file", type=Path, default=CODING / "discovered_targets.json")
     parser.add_argument("--no-skip-existing", action="store_true")
     args = parser.parse_args()
+    try:
+        args.azure_devops_host = validate_azure_devops_host(args.azure_devops_host)
+        args.azure_devops_api_version = validate_azure_devops_api_version(args.azure_devops_api_version)
+    except ValueError as exc:
+        raise SystemExit(str(exc))
 
     tokens = parse_tokens_file(args.tokens_file)
     gh_token = tokens.get(args.github_token_name)
@@ -282,6 +379,27 @@ def main() -> int:
                 args.repos_root,
                 email=bb_email,
                 skip_existing=skip_existing,
+            )
+
+    azure_orgs = list(args.azure_devops_org)
+    if args.targets_file.exists():
+        azure_orgs += [
+            o for o in (targets.get("azure_devops_orgs") or []) if o not in azure_orgs
+        ]
+    if azure_orgs:
+        az_token = tokens.get(args.azure_devops_token_name)
+        if not az_token:
+            raise SystemExit(f"Missing {args.azure_devops_token_name!r} in tokens file")
+        register_azure_devops_pat(az_token)
+        log(f"Azure DevOps organisations: {len(azure_orgs)}")
+        for org in azure_orgs:
+            summary[f"azure-devops:{org}"] = clone_azure_devops_org(
+                az_token,
+                org,
+                args.repos_root,
+                host=args.azure_devops_host,
+                skip_existing=skip_existing,
+                api_version=args.azure_devops_api_version,
             )
 
     log(json.dumps({"summary": summary}, indent=2))

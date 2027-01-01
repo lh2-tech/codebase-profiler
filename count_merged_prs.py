@@ -86,6 +86,34 @@ def validate_host(host: str, *, name: str = "host", allow_scheme: bool = False) 
     return value.rstrip("/")
 
 
+_AZURE_DEVOPS_PATH_SEGMENT = re.compile(r"[A-Za-z0-9._~\-]+")
+
+
+def validate_azure_devops_host(host: str, *, name: str = "--azure-devops-host") -> str:
+    """Like validate_host(allow_scheme=True) but also accepts a collection path for Azure DevOps Server
+    (``server.corp/tfs/DefaultCollection``). Each path segment is limited to ``[A-Za-z0-9._~-]`` (no ``@``,
+    query, fragment, backslash, ``%`` or dot-segments), so the PAT can only go to the named host. Used for this
+    one flag: every other host still goes through validate_host and stays path-free."""
+    value = (host or "").strip()
+    rest = value
+    scheme = ""
+    for prefix in ("https://", "http://"):
+        if rest.lower().startswith(prefix):
+            scheme, rest = rest[: len(prefix)], rest[len(prefix):]
+            break
+    authority, _, path = rest.partition("/")
+    segments = [seg for seg in path.split("/") if seg != ""]
+    if any(seg in (".", "..") or not _AZURE_DEVOPS_PATH_SEGMENT.fullmatch(seg) for seg in segments) or re.search(
+        r"[\s@\\?#%]", value
+    ):
+        raise ValueError(
+            f"invalid {name} {host!r}: expected host[:port][/collection], e.g. server.corp/tfs/DefaultCollection"
+        )
+    # authority goes through the bare-host check (letters, digits, dots, hyphens, optional :port)
+    validate_host(scheme + authority, name=name, allow_scheme=True)
+    return scheme + "/".join([authority, *segments])
+
+
 def _is_rate_limit_text(text: str) -> bool:
     lowered = text.lower()
     return (

@@ -1,6 +1,6 @@
 # Codebase Profiler
 
-Privacy-safe repository evidence extractor with a local browser UI. Analyses GitHub/GitLab organisations, Bitbucket Cloud workspaces, folders of local Mercurial clones, or depot paths on a Perforce server, and produces a metadata-only archive (no source code in the output zip).
+Privacy-safe repository evidence extractor with a local browser UI. Analyses GitHub/GitLab organisations, Bitbucket Cloud workspaces, Azure DevOps organisations, folders of local Mercurial clones, or depot paths on a Perforce server, and produces a metadata-only archive (no source code in the output zip).
 
 ## Quick start (no Docker)
 
@@ -96,6 +96,21 @@ REST and git authenticate differently, and the tool handles both: REST uses `ema
 
 Bitbucket Cloud has no account-wide discovery (`/workspaces` is gone and `/repositories` without a workspace returns `410`), so there is no "analyse everything this token can access" option — name the workspace. The API exposes neither a language breakdown nor a contributor list, so those come from the clone (SCC and git authors). Bitbucket Server / Data Center is not supported.
 
+### Azure DevOps
+
+| | Required |
+|---|---|
+| Token type | Personal access token (PAT), sent over HTTP Basic (`base64(":" + PAT)`) |
+| Scopes | **Code (Read)** (`vso.code`). Microsoft's docs list it as the only scope for the Repositories - List and Pull Requests - Get Pull Requests calls the tool makes, and `git clone` needs it too |
+| Organisation | The name after `dev.azure.com/` (always required). `--azure-devops-project` optionally restricts to one project |
+| Host | `dev.azure.com` by default. For Azure DevOps Server (on-prem) pass `--azure-devops-host host[:port][/collection]` (also `http://` for a plain-HTTP server). Without a path the collection URL is `https://<host>/<org>`. With a path (`server.corp/tfs/DefaultCollection`) the path **is** the collection: URLs are `https://server.corp/tfs/DefaultCollection/<project>/...` and `--azure-devops-org` is only a label in `org/project/repo` (use the collection name). Only letters, digits, `.`, `_`, `~` and `-` are allowed in path segments (no `@`, query, fragment or `%`); the same check applies in `clone_all_repos.py` and the UI |
+| API version | `--azure-devops-api-version` (default `7.1`). 7.1 needs Azure DevOps Services or **Azure DevOps Server 2022.1+**; older servers need e.g. `6.0` (Server 2020) or `5.0` (Server 2019) |
+| Token-file key | `azure_devops_token` (override with `--azure-devops-token-name`) |
+
+The tool only reads. It never calls the Projects API, so *Project and Team (Read)* is not needed. The PAT's account must be able to see the repositories you want, and the PAT's organisation setting must not be limited to a different organisation.
+
+Azure DevOps has no language or contributor API, so those come from the clone (SCC and git authors), as on Bitbucket. The API does report merged PRs: only `completed` PRs count; abandoned and active ones are excluded. PR tiers stay blank (the PR list has no file or review data). Disabled repositories are skipped; an empty repository (no default branch) is still cloned and reported with a blank `default_branch`. A repository is `org/project/repo`; project and repository names with spaces are URL-encoded in API and clone URLs. Throttling (`429`/`503` with `Retry-After`) uses the same backoff as GitHub and GitLab. Git cloning uses the PAT as the password of an HTTPS URL; the PAT is masked in logs and errors like the other platforms' tokens: the bare PAT and `base64(":" + PAT)` are registered by value at run start, so they are masked wherever they would appear. Every call sends `X-TFS-FedAuthRedirect: Suppress`; if a server still answers with an HTML sign-in page (bad, expired or under-scoped PAT) the repo or run fails with an authentication error. Repository and PR listings are deduplicated and a page cap raises an error instead of returning a truncated list. A resumed run reuses the host and api-version stored in `repos.json` (a flag on the command line wins). `clone_all_repos.py` deletes a clone whose `.git/config` could not be scrubbed of the PAT.
+
 ### OpenAI
 
 `openai_key` is only read when LLM mode is enabled (`--llm`, or the checkbox in the UI). Leave it out entirely if you do not use that mode.
@@ -114,6 +129,7 @@ Useful when a security team asks what the token is actually allowed to touch. Al
 
 - **GitLab** — `/groups`, `/groups/:id/projects`, `/projects`, `/projects/:id`, `/projects/:id/languages`, `/projects/:id/members/all`, `/projects/:id/merge_requests` (plus `/:iid`, `/notes`, `/changes`), and `git clone` over HTTPS
 - **Bitbucket** — `/2.0/repositories/:workspace`, `/2.0/repositories/:workspace/:repo`, `/2.0/repositories/:workspace/:repo/pullrequests?state=MERGED`, and `git clone` over HTTPS
+- **Azure DevOps** — `/{org}/_apis/git/repositories` (or `/{org}/{project}/_apis/git/repositories`), `/{org}/{project}/_apis/git/repositories/{repo}`, `/{org}/{project}/_apis/git/repositories/{id}/pullrequests?searchCriteria.status=completed` (all `api-version=7.1`), and `git clone` over HTTPS
 - **GitHub** — `/user`, `/user/orgs`, `/user/repos`, `/orgs/:org/repos`, `/repos/:full_name`, `/repos/:full_name/languages`, `/repos/:full_name/contributors`, `/repos/:owner/:name/pulls`, and `git clone` over HTTPS
 
 ## UI features
@@ -122,6 +138,7 @@ Useful when a security team asks what the token is actually allowed to touch. Al
 - **Progress bar** — shows repository completion while a run is active, including failure classes (timeout, rate_limit, network, …)
 - **Organisation / group discovery** — load orgs/groups the token belongs to
 - **Bitbucket workspace** — enter a workspace slug and load its repositories (Bitbucket cannot list workspaces)
+- **Azure DevOps organisation** — enter an organisation (and optionally a project) and load its repositories
 - **Accessible GitHub repositories** — load every repo the token can access (owner, collaborator, and org member), including direct invites outside org membership
 - **Manual repository list** — paste `owner/repo` lines when discovery still misses a target
 - **Repository selection** — optional picker to limit which repos/projects are processed, with a search box to filter long lists
@@ -133,7 +150,7 @@ Useful when a security team asks what the token is actually allowed to touch. Al
 
 ## Modes
 
-### Hosted platform (GitHub / GitLab / Bitbucket)
+### Hosted platform (GitHub / GitLab / Bitbucket / Azure DevOps)
 
 - Put credentials in the host `secrets/tokens` file (mounted into the container automatically)
 - In the UI, choose the token key name (for example `github-data-token`) — no path entry needed
@@ -156,7 +173,17 @@ python extract_org_raw_data.py --bitbucket-repo my-workspace/repo-one --tokens-f
 python clone_all_repos.py --bitbucket-workspace my-workspace   # clones into <repos-root>/bitbucket/<workspace>/
 ```
 
-**Measured branch.** For cloned repos (GitHub, GitLab, Bitbucket) every git/LOC/language metric is read from the remote branch with the newest commit, not the platform default, and the choice is recorded in the `measured_branch` column (`default_branch` stays as the API reports it). Ties go to the default branch. Set `EXTRACT_USE_DEFAULT_BRANCH=1` to restore the old default-branch behaviour. Local-path targets (`--hg --local-repos-dir`) are measured as checked out, unless `EXTRACT_LOCAL_LATEST_BRANCH=1` is set: then the same newest-branch rule applies to them (a clone of an export uses its remote-tracking branches, a repo without a remote its own branches) and the repo's HEAD is moved to that branch, which is why it is opt-in. `commits_default_branch` then counts the default branch's own history. `EXTRACT_LOCAL_BRANCH_MAP=<file>` (JSON `{local repo directory name: branch}`, names case-insensitive) makes a local repo be measured on the branch the client named: it is checked out if it exists (own branch, else `origin/`), wins over the newest-branch rule, and is recorded in `measured_branch`. A missing branch, unreadable or malformed file falls back to the normal rule.
+Azure DevOps needs an organisation (all repos across all projects), optionally narrowed to a project; `--azure-devops-repo org/project/repo` (repeatable) picks single repositories:
+
+```bash
+python extract_org_raw_data.py --azure-devops-org my-org --tokens-file tokens
+python extract_org_raw_data.py --azure-devops-org my-org --azure-devops-project "My Project" --tokens-file tokens
+python extract_org_raw_data.py --azure-devops-repo "my-org/My Project/repo-one" --tokens-file tokens
+python extract_org_raw_data.py --azure-devops-org my-org --azure-devops-host tfs.example.com --azure-devops-token-name my_pat_key --tokens-file tokens   # Azure DevOps Server
+python clone_all_repos.py --azure-devops-org my-org   # clones into <repos-root>/azure-devops/<org>/
+```
+
+**Measured branch.** For cloned repos (GitHub, GitLab, Bitbucket, Azure DevOps) every git/LOC/language metric is read from the remote branch with the newest commit, not the platform default, and the choice is recorded in the `measured_branch` column (`default_branch` stays as the API reports it). Ties go to the default branch. Set `EXTRACT_USE_DEFAULT_BRANCH=1` to restore the old default-branch behaviour. Local-path targets (`--hg --local-repos-dir`) are measured as checked out, unless `EXTRACT_LOCAL_LATEST_BRANCH=1` is set: then the same newest-branch rule applies to them (a clone of an export uses its remote-tracking branches, a repo without a remote its own branches) and the repo's HEAD is moved to that branch, which is why it is opt-in. `commits_default_branch` then counts the default branch's own history. `EXTRACT_LOCAL_BRANCH_MAP=<file>` (JSON `{local repo directory name: branch}`, names case-insensitive) makes a local repo be measured on the branch the client named: it is checked out if it exists (own branch, else `origin/`), wins over the newest-branch rule, and is recorded in `measured_branch`. A missing branch, unreadable or malformed file falls back to the normal rule.
 
 **Merged PRs.** When the platform API reports no merged PRs/MRs for a repository, the count falls back to git history: numbered markers (GitHub merges, Bitbucket "Merged in … (pull request #N)", GitLab "See merge request !N", Azure DevOps "Merged PR N: title" (merge or squash, told apart by the parent count) and its TFS/VSTS form "Merge pull request N from <branch> into <target>", `(#N)` squash commits) plus every other merge commit. Each record in `merged_prs_detected_from_git.json` says which `platform` its wording came from. Only the measured branch is scanned (the branch with the most recent commit, which the run checks out before measuring; see `measured_branch`), so merges made only on other branches are not counted.
 
@@ -164,9 +191,9 @@ python clone_all_repos.py --bitbucket-workspace my-workspace   # clones into <re
 
 Eight columns are appended after the last duplicate column of `summary.csv` (computed by `repo_id.py`, spec v1; golden vectors in `repo_id_vectors.json`, tested by `test_repo_id.py`):
 
-- `platform`, `host`: from the run's own settings (`github`/`--github-host`, `gitlab`/`--gitlab-host`, `bitbucket`/`bitbucket.org`). Blank for local/offline runs and for hg/svn/p4/plastic; never guessed.
+- `platform`, `host`: from the run's own settings (`github`/`--github-host`, `gitlab`/`--gitlab-host`, `bitbucket`/`bitbucket.org`, `azure-devops`/`--azure-devops-host`). Blank for local/offline runs and for hg/svn/p4/plastic; never guessed.
 - `repo_uid`: `r1-` + 32 hex of the sorted root commits of the declared `default_branch` (never `measured_branch`). Blank when `uid_basis` is not `roots`.
-- `source_key`: `s1-` + 32 hex of `host/path` (GitHub `owner/repo`, GitLab full namespace, Bitbucket `workspace/slug`). Built from host + full name, never from the tokenised clone URL. Blank without a platform host.
+- `source_key`: `s1-` + 32 hex of `host/path` (GitHub `owner/repo`, GitLab full namespace, Bitbucket `workspace/slug`, Azure DevOps `org/project/repo`). Built from host + full name, never from the tokenised clone URL. Blank without a platform host.
 - `id_version` (`1`), `uid_basis` (`roots`, `shallow`, `empty` or `non-git`), `uid_branch` (the branch the roots were read from), `root_count`.
 
 Ids are computed from the fresh clone before any checkout or branch selection. The same fields are written into `git/<slug>/git_stats.json`.
@@ -190,7 +217,7 @@ Aggregate-only columns added to `summary.csv` (implemented in `code_metrics.py`)
 
 The Docker image pre-downloads every grammar at build time (and fails the build if one will not load); at run time a failed grammar load is retried 3 times.
 
-PR tiers need the platform API: GitHub and GitLab only (GitLab adds one `closes_issues` call per MR). Bitbucket, git-history-only and local runs leave them blank. Tiers are applied Rich > Simple > Standard. Per-PR tiers are written to `api/<repo>/pr_tiers.json`.
+PR tiers need the platform API: GitHub and GitLab only (GitLab adds one `closes_issues` call per MR). Bitbucket, Azure DevOps, git-history-only and local runs leave them blank. Tiers are applied Rich > Simple > Standard. Per-PR tiers are written to `api/<repo>/pr_tiers.json`.
 
 ### Resume / retry (CLI)
 
@@ -369,7 +396,7 @@ PRs are found by their merge/squash commit in history (the same markers as the m
 
 | How the PRs were counted | `merged_prs` | `local_merges` |
 |---|---|---|
-| The hosting platform's API (GitHub, GitLab, Bitbucket) | its count of merged PRs/MRs (`0` stays `0`) | column omitted |
+| The hosting platform's API (GitHub, GitLab, Bitbucket, Azure DevOps) | its count of merged PRs/MRs (`0` stays `0`) | column omitted |
 | A run with no hosting platform (Mercurial, Perforce, SVN, Plastic) | blank: the platform was not asked | merge and squash commits (Perforce: integration changelists) |
 
 A merge commit is not a pull request (a local `git merge` or `git pull` makes one too), so the two never share a column.
@@ -382,9 +409,9 @@ archive cannot execute. `--github-host` / `--gitlab-host` must be a bare host (`
 ### Compatibility with Squirrel
 
 Squirrel (`stages.py`) reads `summary.csv` by header name (`loc`, `commits`, `merged_prs`) and may still pass `--no-for-check`.
-`local_merges` sits right after `merged_prs` but only appears in runs with no hosting platform (it is omitted from the CSV/XLSX on GitHub, GitLab and Bitbucket runs); an offline run leaves `merged_prs` blank (unknown) instead of putting the merge-commit
+`local_merges` sits right after `merged_prs` but only appears in runs with no hosting platform (it is omitted from the CSV/XLSX on GitHub, GitLab, Bitbucket and Azure DevOps runs); an offline run leaves `merged_prs` blank (unknown) instead of putting the merge-commit
 count there, so a reader that compares it with a delivery's PR metadata no longer counts merge commits as missing PRs.
-`summary.csv` gains a `subgroup` column right after `org` (GitLab: the path between group and repo, e.g. `mobile-apps` or `a/b`; Bitbucket: the project name; GitHub: blank), so same-named repos in different subgroups keep separate rows. Squirrel reads by header name, so this does not affect it. Existing columns are otherwise untouched (the three duplicate columns are only appended at the end).
+`summary.csv` gains a `subgroup` column right after `org` (GitLab: the path between group and repo, e.g. `mobile-apps` or `a/b`; Bitbucket and Azure DevOps: the project name; GitHub: blank), so same-named repos in different subgroups keep separate rows. Squirrel reads by header name, so this does not affect it. Existing columns are otherwise untouched (the three duplicate columns are only appended at the end).
 
 The for-check output (`for-check.csv`, the `for-check` sheet of `summary.xlsx`, per-repo `for_check.json`) was removed. `--no-for-check` and `--for-check-refs` are still accepted as deprecated no-ops, so existing callers keep working.
 
