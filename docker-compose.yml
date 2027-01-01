@@ -23,6 +23,7 @@ services:
       AWS_SECRET_ACCESS_KEY:
       AWS_SESSION_TOKEN:
       AWS_REGION:
+      AWS_DEFAULT_REGION:
     volumes:
       # Mount the directory, not the file: a single-file bind mount pins one
       # inode, so if the host tokens file is created or replaced after the
@@ -32,4 +33,10 @@ services:
       - ${LOCAL_HG_REPOS_DIR:-./hg-repos}:/data/hg-repos:ro
       - ${LOCAL_P4_WORKSPACES_DIR:-./p4-workspaces}:/data/p4-workspaces:ro
       - ${LOCAL_SVN_WORKINGCOPIES_DIR:-./svn-workingcopies}:/data/svn-workingcopies:ro
+      # AWS CodeCommit with a named profile (AWS_PROFILE): mount the host's AWS config read-only, or the container has
+      # no profile to read. Leave this commented out when you paste keys in the UI, use env keys or the tokens file.
+      # SSO users: export the credentials into the environment instead (a login refreshed on the host is not
+      # refreshed inside the container), e.g.
+      #   eval "$(aws configure export-credentials --format env)"   then   docker compose up
+      # - ${HOME}/.aws:/root/.aws:ro
     restart: unless-stopped

@@ -273,7 +273,9 @@ def clone_codecommit_region(
     skip_existing: bool = True,
 ) -> dict[str, int]:
     """Every repository of the credentials' account in one region. The clone URL carries no secret (the
-    git-remote-codecommit helper signs it from AWS_* in the clone subprocess env), so .git/config stays clean."""
+    git-remote-codecommit helper signs it from AWS_* in the clone subprocess env), so .git/config stays clean.
+    (While a clone runs, the helper's own ``git remote-http`` child has the access key id, session token and a
+    time-limited signature in its argv; the secret key is never there.)"""
     region_dir = dest_root / "codecommit" / safe_name(creds.region)
     region_dir.mkdir(parents=True, exist_ok=True)
     stats = {"listed": 0, "cloned": 0, "skipped": 0, "failed": 0}
@@ -289,10 +291,13 @@ def clone_codecommit_region(
     for meta in repos:
         name = str(meta["name"])
         dest = region_dir / safe_name(name)
-        if skip_existing and is_cloned(dest):
-            stats["skipped"] += 1
-            continue
         try:
+            # A name of only dots resolves to region_dir or its parent, and clone_repo deletes dest first.
+            codecommit_api.validate_repo_name(name)
+            ensure_inside(dest, region_dir)
+            if skip_existing and is_cloned(dest):
+                stats["skipped"] += 1
+                continue
             log(f"  cloning {name}")
             clone_repo(
                 codecommit_api.clone_url(creds.region, name),

@@ -1544,8 +1544,10 @@ def fetch_azure_devops_merged_prs(
 #
 # API reads go through boto3 (codecommit_api.py); there is no language or contributor API, so both come from the clone
 # (scc / git authors) as on Bitbucket. Clone approach: git runs the ``git-remote-codecommit`` remote helper on a
-# ``codecommit::<region>://<repo>`` URL and the helper signs the request with AWS_* variables. That keeps every secret
-# out of the URL and argv; the variables are set in the clone subprocess env only. The run's git hardening does not
+# ``codecommit::<region>://<repo>`` URL and the helper signs the request with AWS_* variables. Our own URL and argv
+# carry no credential and the variables are set in the clone subprocess env only. The helper itself starts
+# ``git remote-http`` with a signed URL: the access key id, the session token and a time-limited SigV4 signature are in
+# that child's argv (visible in ps while the clone runs); the secret access key never is. The run's git hardening does not
 # restrict protocols (no GIT_ALLOW_PROTOCOL / protocol.allow), so the helper is reachable; clone_repo still passes
 # ``-c protocol.codecommit.allow=always`` for this one clone so it keeps working if a stricter default is added.
 # The cloneUrlHttp + credential-helper alternative was not needed.
@@ -1558,14 +1560,22 @@ def fetch_codecommit_merged_prs(cc: Any, repo_name: str, secrets: tuple[str, ...
     return prs
 
 
-def codecommit_clients(creds: codecommit_api.CodeCommitCreds) -> tuple[Any, Any]:
-    """(codecommit client, sts client) from one boto3 Session. Registers the secrets for log redaction."""
+def build_codecommit_client(creds: codecommit_api.CodeCommitCreds) -> Any:
+    """One codecommit client from one boto3 Session. Registers the secrets for log redaction."""
+    register_secrets(*creds.secrets)
+    return codecommit_api.make_client(creds, "codecommit", codecommit_api.make_session(creds))
+
+
+def build_codecommit_context(creds: codecommit_api.CodeCommitCreds) -> codecommit_api.CodeCommitContext:
+    """The run's one shared client and the account id (one sts call). Boto3 clients are thread-safe, so every worker
+    uses this client: one adaptive rate limiter and one credential resolution for the whole run. The account id is
+    registered for redaction by value and is used for the repo identity only."""
     register_secrets(*creds.secrets)
     session = codecommit_api.make_session(creds)
-    return (
-        codecommit_api.make_client(creds, "codecommit", session),
-        codecommit_api.make_client(creds, "sts", session),
-    )
+    client = codecommit_api.make_client(creds, "codecommit", session)
+    account = codecommit_api.account_id(codecommit_api.make_client(creds, "sts", session), creds.secrets)
+    register_secrets(account)
+    return codecommit_api.CodeCommitContext(creds=creds, client=client, account_id=account)
 
 
 # ── git / scc ───────────────────────────────────────────────────────────────
@@ -1728,7 +1738,7 @@ def clone_repo(
     When the last try fails on a timeout or network error, one more runs with ``extended_timeout`` as the stall
     limit; if that fails too the error is raised and the run moves on.
 
-    ``extra_env`` / ``drop_env`` are applied to the clone subprocess only (AWS credentials for CodeCommit: never in the
+    ``extra_env`` / ``drop_env`` are applied to the clone subprocess only (AWS credentials for CodeCommit: never in our
     URL or argv). ``allow_protocol`` names one remote-helper protocol to allow for this clone (``protocol.<name>.allow``)."""
     attempts = max(1, retries + 1)
     attempt = 0
@@ -3209,10 +3219,7 @@ def list_azure_devops_repos_for_org(
 
 def list_codecommit_repo_objects(creds: "codecommit_api.CodeCommitCreds") -> list[dict[str, Any]]:
     """Every repository in the credentials' account and region (the CodeCommit counterpart of a workspace)."""
-    register_secrets(*creds.secrets)
-    cc, sts = codecommit_clients(creds)
-    acct = codecommit_api.account_id(sts, creds.secrets)
-    return codecommit_api.list_repos(cc, acct, creds.region, creds.secrets)
+    return codecommit_api.list_repos(build_codecommit_client(creds), creds.region, creds.secrets)
 
 
 def list_codecommit_repos_for_region(creds: "codecommit_api.CodeCommitCreds") -> list[dict[str, str]]:
@@ -3285,7 +3292,7 @@ def _id_platform_host(
     if target.vcs != "git" or target.platform not in ("github", "gitlab", "bitbucket", "azure-devops", "codecommit"):
         return "", ""
     if target.platform == "codecommit":
-        # git-codecommit.<region>.amazonaws.com; full_name is "<account id>/<repo>"
+        # git-codecommit.<region>.amazonaws.com; full_name is the repository name
         host = codecommit_api.codecommit_host(str((target.meta or {}).get("region") or ""))
     else:
         host = {
@@ -3478,7 +3485,7 @@ def process_repo(
     azure_devops_token_name: str = DEFAULT_AZURE_DEVOPS_TOKEN_NAME,
     azure_devops_host: str = DEFAULT_AZURE_DEVOPS_HOST,
     azure_devops_api_version: str = AZURE_DEVOPS_API_VERSION,
-    codecommit_creds: "codecommit_api.CodeCommitCreds | None" = None,
+    codecommit_ctx: "codecommit_api.CodeCommitContext | None" = None,
     llm_config: LLMConfig | None,
     run_dir: Path,
     clones_dir: Path,
@@ -3493,6 +3500,8 @@ def process_repo(
     org = target.org
     repo = target.full_name.split("/")[-1]
     slug = safe_name(target.full_name.replace("/", "__"))
+    if not slug.strip("."):  # "." / ".." would resolve to a parent folder that clone_repo empties
+        slug = "_" + (slug or "repo")
     api_dir = run_dir / "api" / slug
     git_dir = run_dir / "git" / slug
     api_dir.mkdir(parents=True, exist_ok=True)
@@ -3622,11 +3631,12 @@ def process_repo(
 
             clone_url = azure_devops_clone_url(target.full_name, token, azure_devops_host)
         elif target.platform == "codecommit":
-            if codecommit_creds is None:
+            if codecommit_ctx is None:
                 raise RuntimeError("CodeCommit credentials missing")
+            codecommit_creds = codecommit_ctx.creds
             secrets = codecommit_creds.secrets
-            cc_client, _sts = codecommit_clients(codecommit_creds)
-            cc_repo = target.full_name.split("/", 1)[-1]
+            cc_client = codecommit_ctx.client  # shared by every worker: no per-repo session or client
+            cc_repo = codecommit_api.validate_repo_name(target.full_name)
             row["repo_created_at"] = meta.get("created_at") or ""
             row["primary_language"] = ""
             row["default_branch"] = meta.get("default_branch") or ""  # blank for an empty repository
@@ -3695,17 +3705,20 @@ def process_repo(
         # The remote is built from host + full_name, never from the tokenised clone URL.
         id_platform, id_host = _id_platform_host(target, github_host, gitlab_host, azure_devops_host)
         id_collection = azure_devops_split_host(azure_devops_host)[2] if id_platform == "azure-devops" else ""
+        if target.platform == "codecommit":
+            # "<account id>/<repo>" with the host given, the canonical form in repo_id_vectors.json: this keeps the
+            # source_key account-unique. The account id goes into the hash only, never into an output. Without it
+            # (no shared context) the key stays blank rather than guessed.
+            id_remote = (
+                f"{codecommit_ctx.account_id}/{target.full_name}" if codecommit_ctx and codecommit_ctx.account_id else None
+            )
+        elif id_platform == "azure-devops":
+            id_remote = f"https://{id_host}/{id_collection + '/' if id_collection else ''}{target.full_name}"
+        else:
+            id_remote = f"{id_host}/{target.full_name}"
         ids = repo_id.compute(
             str(clone_path) if target.vcs == "git" else None,
-            # CodeCommit: the bare "<account id>/<repo>" with the host given, which is the canonical form in
-            # repo_id_vectors.json. Azure DevOps: a full https URL (collection path included). The other platforms
-            # keep the form they have always used.
-            remote=(
-                target.full_name if target.platform == "codecommit"
-                else f"https://{id_host}/{id_collection + '/' if id_collection else ''}{target.full_name}"
-                if id_platform == "azure-devops"
-                else f"{id_host}/{target.full_name}"
-            ) if id_host else None,
+            remote=id_remote if id_host else None,
             host=id_host or None,
             default_branch=row["default_branch"] if row["default_branch"] != "not_collected_offline" else None,
             vcs=target.vcs,
@@ -4287,7 +4300,7 @@ def build_targets(
     github_token_name: str,
     gitlab_token_name: str,
     github_token_fn: Callable[[], str] | None = None,
-    codecommit_creds: "codecommit_api.CodeCommitCreds | None" = None,
+    codecommit_ctx: "codecommit_api.CodeCommitContext | None" = None,
 ) -> list[RepoTarget]:
     targets: list[RepoTarget] = []
 
@@ -4459,28 +4472,33 @@ def build_targets(
                         meta={**meta, **az_settings},
                     )
                 )
-    cc_repos = getattr(args, "codecommit_repo", None) or []
+    # Names only: a pasted "<account>/<repo>" from an older picker still works.
+    cc_repos = [r.strip().split("/")[-1] for r in (getattr(args, "codecommit_repo", None) or []) if r.strip()]
     if getattr(args, "codecommit_all", False) or cc_repos:
-        if codecommit_creds is None:
+        if codecommit_ctx is None:
             raise SystemExit("CodeCommit needs credentials and a region (see --codecommit-region)")
-        cc, sts = codecommit_clients(codecommit_creds)
-        acct = codecommit_api.account_id(sts, codecommit_creds.secrets)
-        if getattr(args, "codecommit_all", False):
-            cc_targets = [
-                RepoTarget(platform="codecommit", org=acct, full_name=str(meta["full_name"]), meta=meta)
-                for meta in codecommit_api.list_repos(cc, acct, codecommit_creds.region, codecommit_creds.secrets)
-            ]
-            if cc_repos:
-                cc_targets = filter_local_targets(cc_targets, cc_repos)
-            targets.extend(cc_targets)
-        else:
-            for name in cc_repos:
-                meta = codecommit_api.fetch_repo(
-                    cc, name.strip().split("/")[-1], acct, codecommit_creds.region, codecommit_creds.secrets
-                )
-                targets.append(
-                    RepoTarget(platform="codecommit", org=acct, full_name=str(meta["full_name"]), meta=meta)
-                )
+        cc_org = codecommit_ctx.org  # codecommit-<region>: the account id never becomes an org, path or label
+        try:
+            if getattr(args, "codecommit_all", False):
+                cc_targets = [
+                    RepoTarget(platform="codecommit", org=cc_org, full_name=str(meta["full_name"]), meta=meta)
+                    for meta in codecommit_api.list_repos(
+                        codecommit_ctx.client, codecommit_ctx.region, codecommit_ctx.creds.secrets
+                    )
+                ]
+                if cc_repos:
+                    cc_targets = filter_local_targets(cc_targets, cc_repos)
+                targets.extend(cc_targets)
+            else:
+                for name in cc_repos:
+                    meta = codecommit_api.fetch_repo(
+                        codecommit_ctx.client, name, codecommit_ctx.region, codecommit_ctx.creds.secrets
+                    )
+                    targets.append(
+                        RepoTarget(platform="codecommit", org=cc_org, full_name=str(meta["full_name"]), meta=meta)
+                    )
+        except codecommit_api.CodeCommitError as exc:
+            raise SystemExit(str(exc)) from exc
 
     if not targets:
         raise SystemExit(
@@ -5138,6 +5156,7 @@ def main() -> int:
         return cmd_list_installations(args, tokens)
 
     codecommit_creds: codecommit_api.CodeCommitCreds | None = None
+    codecommit_ctx: codecommit_api.CodeCommitContext | None = None
     if codecommit_wanted and not args.offline:
         resumed_region = next(
             (str((t.meta or {}).get("region") or "") for t in (resumed_targets or []) if t.platform == "codecommit"), ""
@@ -5159,6 +5178,11 @@ def main() -> int:
             raise SystemExit(
                 "CodeCommit clones need the `git-remote-codecommit` helper on PATH (pip install git-remote-codecommit)."
             )
+        # ONE client and ONE sts call for the whole run (listing, every worker, every retry pass).
+        try:
+            codecommit_ctx = build_codecommit_context(codecommit_creds)
+        except codecommit_api.CodeCommitError as exc:
+            raise SystemExit(str(exc)) from exc
 
     if not shutil.which("scc"):
         raise SystemExit("scc not found on PATH — install with: brew install scc")
@@ -5213,7 +5237,7 @@ def main() -> int:
                 github_token_name,
                 args.gitlab_token_name,
                 github_token_fn=github_token_fn,
-                codecommit_creds=codecommit_creds,
+                codecommit_ctx=codecommit_ctx,
             )
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -5350,7 +5374,7 @@ def main() -> int:
             azure_devops_token_name=args.azure_devops_token_name,
             azure_devops_host=args.azure_devops_host,
             azure_devops_api_version=args.azure_devops_api_version,
-            codecommit_creds=codecommit_creds,
+            codecommit_ctx=codecommit_ctx,
             github_token_fn=github_token_fn,
             llm_config=llm_config,
             run_dir=run_dir,

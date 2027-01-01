@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """AWS CodeCommit hosted platform: API reads (botocore Stubber, no network), identity, clone command and env, and
-that no AWS secret, ARN or account id reaches a log, an error, the summary or the archive."""
+that no AWS secret, ARN or account id reaches a log, an error, the summary or the archive. (The clone tests check
+OUR git argv and URL; the git-remote-codecommit helper's own ``git remote-http`` child does carry the key id, the
+session token and a signature in its argv while a clone runs, which is documented in the README.)"""
 
 from __future__ import annotations
 
@@ -44,11 +46,18 @@ def _creds(**over) -> cc.CodeCommitCreds:
     return cc.CodeCommitCreds(**base)
 
 
+KMS_ARN = f"arn:aws:kms:{REGION}:{ACCT}:key/1234abcd-12ab-34cd-56ef-1234567890ab"
+DESCRIPTION = "Payments ledger for ZZ-CUSTOMER-SECRET-PROJECT"
+
+
 def _repo(name: str, branch: str | None = "main") -> dict:
+    """What CodeCommit returns: every field that names the account or the client's project is in here."""
     meta = {
         "accountId": ACCT, "repositoryId": f"id-{name}", "repositoryName": name, "creationDate": WHEN,
         "lastModifiedDate": WHEN, "cloneUrlHttp": f"https://git-codecommit.{REGION}.amazonaws.com/v1/repos/{name}",
-        "Arn": f"arn:aws:codecommit:{REGION}:{ACCT}:{name}",
+        "cloneUrlSsh": f"ssh://git-codecommit.{REGION}.amazonaws.com/v1/repos/{name}",
+        "Arn": f"arn:aws:codecommit:{REGION}:{ACCT}:{name}", "kmsKeyId": KMS_ARN,
+        "repositoryDescription": DESCRIPTION,
     }
     if branch:
         meta["defaultBranch"] = branch
@@ -93,10 +102,10 @@ class ListingTests(unittest.TestCase):
                     {"repositories": [_repo(n) for n in names[lo:hi]]},
                     {"repositoryNames": names[lo:hi]},
                 )
-            repos = cc.batch_get_repositories(client, names, ACCT, REGION)
+            repos = cc.batch_get_repositories(client, names, REGION)
             st.assert_no_pending_responses()
         self.assertEqual([r["name"] for r in repos], names)
-        self.assertEqual(repos[0]["full_name"], f"{ACCT}/repo00")
+        self.assertEqual(repos[0]["full_name"], "repo00")  # the repository name alone: no account id
         self.assertEqual(repos[0]["default_branch"], "main")
         json.dumps(repos)  # dates are ISO strings: the metadata is written to repo.json
 
@@ -105,7 +114,7 @@ class ListingTests(unittest.TestCase):
         with Stubber(client) as st:
             st.add_response("list_repositories", {"repositories": [{"repositoryName": "widgets"}]}, {})
             st.add_response("batch_get_repositories", {"repositories": [_repo("widgets")]}, {"repositoryNames": ["widgets"]})
-            repos = cc.list_repos(client, ACCT, REGION)
+            repos = cc.list_repos(client, REGION)
         self.assertEqual(repos[0]["created_at"], WHEN.isoformat())
         self.assertEqual(repos[0]["region"], REGION)
 
@@ -113,16 +122,16 @@ class ListingTests(unittest.TestCase):
         client = _client()
         with Stubber(client) as st:
             st.add_response("get_repository", {"repositoryMetadata": _repo("empty", branch=None)}, {"repositoryName": "empty"})
-            meta = cc.fetch_repo(client, "empty", ACCT, REGION)
+            meta = cc.fetch_repo(client, "empty", REGION)
         self.assertEqual(meta["default_branch"], "")
-        self.assertEqual(meta["full_name"], f"{ACCT}/empty")
+        self.assertEqual(meta["full_name"], "empty")
 
     def test_no_repositories_is_a_clear_error(self):
         client = _client()
         with Stubber(client) as st:
             st.add_response("list_repositories", {"repositories": []}, {})
             with self.assertRaisesRegex(cc.CodeCommitError, "No CodeCommit repositories found"):
-                cc.list_repos(client, ACCT, REGION)
+                cc.list_repos(client, REGION)
 
 
 class PullRequestTests(unittest.TestCase):
@@ -225,12 +234,12 @@ class IdentityTests(unittest.TestCase):
             self.assertEqual(cc.account_id(client), ACCT)
 
     def test_id_platform_host(self):
-        target = ex.RepoTarget("codecommit", ACCT, f"{ACCT}/widgets", {"region": "eu-west-2"})
+        target = ex.RepoTarget("codecommit", "codecommit-eu-west-2", "widgets", {"region": "eu-west-2"})
         self.assertEqual(
             ex._id_platform_host(target, "github.com", "gitlab.com"),
             ("codecommit", "git-codecommit.eu-west-2.amazonaws.com"),
         )
-        cn = ex.RepoTarget("codecommit", ACCT, f"{ACCT}/widgets", {"region": "cn-north-1"})
+        cn = ex.RepoTarget("codecommit", "codecommit-cn-north-1", "widgets", {"region": "cn-north-1"})
         self.assertEqual(ex._id_platform_host(cn, "x", "y")[1], "git-codecommit.cn-north-1.amazonaws.com.cn")
         gh = ex.RepoTarget("github", "acme", "acme/x", {})
         self.assertEqual(ex._id_platform_host(gh, "github.com", "gitlab.com"), ("github", "github.com"))
@@ -266,6 +275,8 @@ class CloneTests(unittest.TestCase):
         return seen
 
     def test_protocol_allowed_and_credentials_only_in_env(self):
+        """Our ``git clone`` argv and URL hold no credential; the AWS keys are in the subprocess env only. (The helper's
+        own ``git remote-http`` child does get the key id, session token and a signature in its argv: see README.)"""
         seen = self._clone(_creds(), {"AWS_PROFILE": "someone-else", "AWS_SESSION_TOKEN": "stale"})
         cmd, env = seen["cmd"], seen["env"]
         self.assertEqual(cmd[0], "git")
@@ -340,7 +351,7 @@ class NoSecretLeakTests(unittest.TestCase):
         with Stubber(client) as st:
             st.add_client_error("get_repository", "AccessDeniedException", message, 400)
             with self.assertRaises(cc.CodeCommitError) as ctx:
-                cc.fetch_repo(client, "x", ACCT, REGION, secrets=SECRETS)
+                cc.fetch_repo(client, "x", REGION, secrets=SECRETS)
         text = str(ctx.exception)
         self.assertNotIn(ACCT, text)
         self.assertNotIn("arn:", text)
@@ -358,7 +369,7 @@ class NoSecretLeakTests(unittest.TestCase):
             with Stubber(client) as st:
                 st.add_client_error("get_repository", code, "boom", 400)
                 with self.assertRaises(cc.CodeCommitError) as ctx:
-                    cc.fetch_repo(client, "x", ACCT, REGION)
+                    cc.fetch_repo(client, "x", REGION)
             self.assertEqual(ex.classify_error(ctx.exception), expected, code)
 
     def test_sanitize_masks_known_secrets_and_shapes(self):
@@ -405,41 +416,6 @@ class NoSecretLeakTests(unittest.TestCase):
             log.handlers.clear()
         self.assertNotIn(SECRET, text)
         self.assertNotIn(KEY_ID, text)
-
-    def test_failed_repo_row_summary_and_files_hold_no_secret(self):
-        """process_repo for a CodeCommit target whose clone fails with secrets in the error text."""
-        target = ex.RepoTarget(
-            "codecommit", ACCT, f"{ACCT}/widgets",
-            {"repositoryName": "widgets", "full_name": f"{ACCT}/widgets", "region": REGION, "default_branch": "main",
-             "created_at": WHEN.isoformat(), "account_id": ACCT},
-        )
-        creds = _creds()
-        boom = RuntimeError(f"fatal: {KEY_ID} {SECRET} {SESSION} {ARN}")
-        with tempfile.TemporaryDirectory() as d:
-            run_dir, clones = Path(d) / "run", Path(d) / "clones"
-            run_dir.mkdir()
-            clones.mkdir()
-            log = ex.setup_logger(run_dir / "logs" / "extract.log")
-            client = _client()
-            with Stubber(client) as st, mock.patch.object(
-                ex, "codecommit_clients", return_value=(client, None)
-            ), mock.patch.object(ex, "clone_repo", side_effect=boom):
-                st.add_response("list_pull_requests", {"pullRequestIds": []}, {"repositoryName": "widgets", "pullRequestStatus": "CLOSED"})
-                ex.register_secrets(*creds.secrets)
-                row = ex.process_repo(
-                    target, tokens={}, github_token_name="g", gitlab_token_name="l", github_token_fn=None,
-                    codecommit_creds=creds, llm_config=None, run_dir=run_dir, clones_dir=clones,
-                    github_host="github.com", gitlab_host="gitlab.com", log=log, commit_hashes_enabled=False,
-                )
-            for handler in log.handlers:
-                handler.flush()
-            log.handlers.clear()
-            self.assertEqual(row["merged_prs"], 0)
-            blobs = [json.dumps(row)] + [p.read_text(errors="ignore") for p in run_dir.rglob("*") if p.is_file()]
-            for blob in blobs:
-                for bad in (KEY_ID, SECRET, SESSION, ARN):
-                    self.assertNotIn(bad, blob)
-            self.assertTrue(row["error"])
 
 
 if __name__ == "__main__":

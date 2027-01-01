@@ -21,6 +21,7 @@
 #   AWS CodeCommit — an IAM access key (read-only policy in README "Token setup") and the region.
 #             aws_session_token is only for temporary credentials. Leave the keys out to use the standard
 #             AWS chain instead (AWS_ACCESS_KEY_ID / AWS_PROFILE / an instance role). Region is required.
+#             STS session tokens expire after about an hour: for long runs use long-term read-only keys.
 #   OpenAI  — only needed for --llm mode
 
 github-data-token=ghp_your_github_token_here

@@ -347,6 +347,50 @@ def read_codecommit_creds(fields: dict[str, list[str]]) -> codecommit_api.CodeCo
     return creds
 
 
+# Environment variables that name a credential source of their own: keys, ECS/EKS container credentials, a web identity
+# token (IRSA), an assumed role. Instance roles (IMDS) have no variable at all, so absence proves nothing.
+AWS_SOURCE_ENV_VARS = (
+    "AWS_ACCESS_KEY_ID",
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+    "AWS_WEB_IDENTITY_TOKEN_FILE",
+    "AWS_ROLE_ARN",
+)
+
+
+def aws_config_files_present(environ: dict[str, str] | None = None, home: Path | None = None) -> bool:
+    """True when a shared credentials or config file is visible (``~/.aws``, possibly a mount, or the env-named files)."""
+    environ = os.environ if environ is None else environ
+    home = Path(home) if home is not None else Path.home()
+    candidates = [
+        Path(environ.get("AWS_SHARED_CREDENTIALS_FILE") or home / ".aws" / "credentials"),
+        Path(environ.get("AWS_CONFIG_FILE") or home / ".aws" / "config"),
+    ]
+    try:
+        return any(path.is_file() for path in candidates)
+    except OSError:
+        return False
+
+
+def codecommit_precheck_error(
+    *, pasted_key: bool, have_tokens_file: bool, environ: dict[str, str] | None = None, home: Path | None = None
+) -> str:
+    """A message only when the run certainly cannot authenticate: an AWS_PROFILE is named but nothing backs it (the
+    Docker case: the host's ~/.aws is not in the container). Everything else, including no hint at all, proceeds: an
+    instance role, ECS task role or web identity cannot be detected from here, and the run then fails with a clear
+    authentication error instead of being refused wrongly."""
+    environ = os.environ if environ is None else environ
+    if pasted_key or have_tokens_file or any(environ.get(name) for name in AWS_SOURCE_ENV_VARS):
+        return ""
+    if (environ.get("AWS_PROFILE") or environ.get("AWS_DEFAULT_PROFILE")) and not aws_config_files_present(environ, home):
+        return (
+            "AWS_PROFILE is set but no ~/.aws credentials or config file is visible to this program (in Docker, mount "
+            "it read-only: see docker-compose.yml). Or paste the access keys above, or export "
+            "AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY (SSO users: aws configure export-credentials --format env)."
+        )
+    return ""
+
+
 def extract_form_settings(fields: dict[str, list[str]]) -> dict[str, Any]:
     llm_enabled = fields.get("llm_enabled", [""])[0] == "on"
     selected = extract_selected_repos(fields)
@@ -2722,18 +2766,9 @@ class Handler(BaseHTTPRequestHandler):
             pasted_token = fields.get(pasted_field, [""])[0].strip()
             if platform == "codecommit":
                 pasted_token = fields.get("aws_access_key_id", [""])[0].strip()
-                if (
-                    not pasted_token
-                    and not have_tokens_file
-                    and not os.environ.get("AWS_ACCESS_KEY_ID")
-                    and not os.environ.get("AWS_PROFILE")
-                ):
-                    self.respond(
-                        HTTPStatus.BAD_REQUEST,
-                        "text/plain",
-                        "Paste the AWS access key id and secret above, or create the tokens file "
-                        "(aws_access_key_id, aws_secret_access_key, aws_region).",
-                    )
+                precheck = codecommit_precheck_error(pasted_key=bool(pasted_token), have_tokens_file=have_tokens_file)
+                if precheck:
+                    self.respond(HTTPStatus.BAD_REQUEST, "text/plain", precheck)
                     return
             elif not pasted_token and not have_tokens_file:
                 self.respond(
